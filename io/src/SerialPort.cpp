@@ -2,10 +2,10 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <termios.h>
+#include <cstdlib>
 #include "SerialPort.h"
-#include "math.hpp"
+#include "math_tools.hpp"
 #include <poll.h>
-
 namespace io
 {
 bool SerialPort::configure_serial(int fd)
@@ -54,6 +54,7 @@ SerialPort::SerialPort(const char *filename):queue_(5000),file_name_(filename),b
 {
     data_ahead_.timestamp = std::chrono::steady_clock::now();
     data_behind_.timestamp = std::chrono::steady_clock::now();
+    last_receive_time_ = std::chrono::steady_clock::now();
     serial_quit = false;
     fd = open(file_name_, O_RDWR | O_NOCTTY | O_SYNC);
     last_fd = fd;
@@ -93,11 +94,15 @@ void SerialPort::read_data()
             fds[0].events = POLLIN;
             
             if (poll(fds, 1, 0) <= 0) {
+                if (std::chrono::steady_clock::now() - last_receive_time_ > std::chrono::seconds(5)) {
+                    tools::logger()->error("Serial timeout: no data received for 5 seconds, exiting.");
+                    std::exit(1);
+                }
                 continue;
             }
             
             // 大缓冲区
-            unsigned char read_buffer[17];
+            unsigned char read_buffer[21];
             long bytes_read = ::read(fd, read_buffer, sizeof(read_buffer));
             
             if (bytes_read <= 0) {
@@ -122,12 +127,19 @@ void SerialPort::read_data()
                 
                 // 使用预计算的缩放因子
                 static constexpr double SCALE = PI / 180.0 / 10000.0;
-                ds.camera_yaw_angle = _std_radian(yaw_ * SCALE);
+                ds.camera_yaw_angle = _std_radian(yaw_ * SCALE * 10);
                 ds.camera_pitch_angle = pit_ * SCALE;
                 ds.camera_roll_angle = _std_radian(roll_ * SCALE - PI);
                 ds.color = read_buffer[15];
-                ds.Buff_or_Armor = read_buffer[16];
+                ds.go_back = read_buffer[16];
+                ds.armor_or_buff = read_buffer[17];
+                double refree_data = read_buffer[18];
+                double pitch4310 = read_buffer[19];
+                double dt7 = read_buffer[20];
+                tools::logger()->info("Received data: yaw {:.4f}, pitch {:.4f}, roll {:.4f}, color {}, go_back {}, armor_or_buff {}, refree_data {}, pitch4310 {}, dt7 {}",
+                    ds.camera_yaw_angle, ds.camera_pitch_angle, ds.camera_roll_angle, static_cast<int>(ds.color), static_cast<int>(ds.go_back), static_cast<int>(ds.armor_or_buff), refree_data, pitch4310,dt7);
                 queue_.push(ds);
+                last_receive_time_ = std::chrono::steady_clock::now();
             }
             
         }
@@ -137,17 +149,18 @@ void SerialPort::read_data()
 void SerialPort::Query(Data_Save &ds,const time_point &t){
     if (data_behind_.timestamp < t) data_ahead_ = data_behind_;
     while (true) {
-        if (queue_.empty())tools::logger()->warn("[SerialPort] WARNING: Queue is empty!");
+        // if (queue_.empty())tools::logger()->warn("[SerialPort] WARNING: Queue is empty!");
         queue_.pop(data_behind_);
         if (data_behind_.timestamp > t) break;
         data_ahead_ = data_behind_;
     }
     ds.timestamp = t;
     ds.color = data_behind_.color;
+    ds.go_back = data_behind_.go_back;
+    ds.armor_or_buff = data_behind_.armor_or_buff;
     ds.camera_yaw_angle = (data_behind_.camera_yaw_angle+data_ahead_.camera_yaw_angle)/2;
     ds.camera_pitch_angle = (data_behind_.camera_pitch_angle+data_ahead_.camera_pitch_angle)/2;
-    ds.camera_roll_angle = (data_behind_.camera_roll_angle+data_ahead_.camera_roll_angle)/2;  
-
+    ds.camera_roll_angle = (data_behind_.camera_roll_angle+data_ahead_.camera_roll_angle)/2;
 }
 
 void SerialPort::SendData(const struct Data_Get &data)
@@ -170,7 +183,7 @@ void SerialPort::SendData(const struct Data_Get &data)
     }
 }
 }
-void Data_Get::Vision2Control(int32_t x, int32_t y, int32_t ui_x, int32_t ui_y, uint8_t found, uint8_t fire)
+void Data_Get::Vision2Control(int32_t x, int32_t y, uint8_t id, uint8_t found, uint8_t fire)
 {
     raw_data[2] = (x >> 24) & 0xff;
     raw_data[3] = (x >> 16) & 0xff;
@@ -180,14 +193,15 @@ void Data_Get::Vision2Control(int32_t x, int32_t y, int32_t ui_x, int32_t ui_y, 
     raw_data[7] = (y >> 16) & 0xff;
     raw_data[8] = (y >> 8) & 0xff;
     raw_data[9] = (y >> 0) & 0xff;
-    raw_data[10] = (ui_x >> 24) & 0xff;
-    raw_data[11] = (ui_x >> 16) & 0xff;
-    raw_data[12] = (ui_x >> 8) & 0xff;
-    raw_data[13] = (ui_x >> 0) & 0xff;
-    raw_data[14] = (ui_y >> 24) & 0xff;
-    raw_data[15] = (ui_y >> 16) & 0xff;
-    raw_data[16] = (ui_y >> 8) & 0xff;
-    raw_data[17] = (ui_y >> 0) & 0xff;
+    raw_data[17] = id;
     raw_data[18] = found;
     raw_data[19] = fire;
+    if(found!=0)tools::logger()->info("Send yaw {:3f} pitch {} found {} fire {}", x*1e-4, y*1e-4,static_cast<int>(found),static_cast<int>(fire));
+}
+
+void Data_Get::Nav2Control(int16_t x, int16_t y){
+    raw_data[10] = (x >> 8) & 0xff;
+    raw_data[11] = (x >> 0) & 0xff;
+    raw_data[12] = (y >> 8) & 0xff;
+    raw_data[13] = (y >> 0) & 0xff;
 }

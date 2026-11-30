@@ -1,10 +1,26 @@
 #include "ArmorSolver.h"
-#include "math.hpp"
+#include "math_tools.hpp"
 #include <opencv2/opencv.hpp>
 #include <opencv2/core/eigen.hpp>
 #include "Base.h"
+#include <algorithm>
+#include <limits>
 #include <numeric>
 #include <string>
+
+namespace
+{
+constexpr bool ENABLE_YAW_CONTINUITY = true;
+constexpr double YAW_ERROR_BAND_PX = 0.4;
+constexpr double JUMP_BRANCH_MIN_SEPARATION_DEG = 5.0;
+
+struct YawCandidate
+{
+    double relative_yaw;
+    double absolute_yaw;
+    double reprojection_error;
+};
+}
 
 
 vector<Point3f> GetWorldPoints(double width,double height){
@@ -18,6 +34,7 @@ vector<Point3f> GetWorldPoints(double width,double height){
 
 Slover::Slover()
 {
+
     auto yaml = YAML::LoadFile(YamlPath);
     auto R_camera2gimbal_data = yaml["Transform"]["R_camera2gimbal"].as<std::vector<double>>();
     auto t_camera2gimbal_data = yaml["Transform"]["t_camera2gimbal"].as<std::vector<double>>();
@@ -28,7 +45,7 @@ Slover::Slover()
     Eigen::Matrix<double, 3, 3, Eigen::RowMajor> camera_matrix(camera_matrix_data.data());
     Eigen::Matrix<double, 1, 5> distort_coeffs(distort_coeffs_data.data());
     cv::eigen2cv(camera_matrix, camera_matrix_);
-    cv::eigen2cv(distort_coeffs, distort_coeffs_); 
+    cv::eigen2cv(distort_coeffs, distort_coeffs_);
     world_points_big = GetWorldPoints(0.115,0.025);
     world_points_small = GetWorldPoints(0.065,0.025);
     p_t_camera2gimbal_ = R_camera2gimbal_.transpose() * t_camera2gimbal_;
@@ -43,7 +60,7 @@ void Slover::UpdateStatus(Data_Save ds){
                         -siny,                cosy*sinx,                cosx*cosy;
 
     cosx = cos(ds.camera_pitch_angle);sinx = sin(ds.camera_pitch_angle);
-    cosy = cos(-ds.camera_yaw_angle); siny = sin(-ds.camera_yaw_angle);
+    cosy = cos(0); siny = sin(0);
     cosz = cos(ds.camera_roll_angle); sinz = sin(ds.camera_roll_angle);                       
     p_R_armor2world_ << cosz*cosy - sinz*sinx*siny,   -sinz*cosx, cosz*siny + sinz*sinx*cosy,
                         sinz*cosy + cosz*sinx*siny,    cosz*cosx, sinz*siny - cosz*sinx*cosy,
@@ -53,7 +70,13 @@ void Slover::UpdateStatus(Data_Save ds){
 }
     
 
-void Slover::Solve(Armor &armor){
+void Slover::Solve(
+    Armor &armor, const Armors &reference_armors,
+    PnPDebugInfo *debug_info){
+    if(debug_info){
+        *debug_info = PnPDebugInfo{};
+    }
+
     if(armor.type == ArmorType::LARGE){
         world_points = world_points_big;
     }else{
@@ -68,10 +91,13 @@ void Slover::Solve(Armor &armor){
     armor.abs_ypd = tools::xyz2ypd(armor.abs_pose);
 
     p_t_armor2world_ = p_R_armor2world_ * xyz_in_camera + p_t_camera2gimbal_;
-    double min_error = 1e10;
+    std::vector<YawCandidate> yaw_candidates;
+    yaw_candidates.reserve(140);
+
+    double min_error = std::numeric_limits<double>::max();
     double best_yaw = 0;
     for(int i=-70;i<70;i+=1){
-        double yaw = sys_yaw + tools::D2R(i);
+        double yaw = tools::D2R(i);
         auto image_points = Reprojection(yaw);
         double error = 0.0;
         for (int j = 0; j < 4; j++) {
@@ -80,12 +106,143 @@ void Slover::Solve(Armor &armor){
         if(error<min_error){
             min_error = error;
             best_yaw = yaw;
-        }  
+        }
+        yaw_candidates.push_back({yaw, sys_yaw + yaw + PI, error});
     }
-    
-    armor.yaw = best_yaw+PI;
-    armor.predict_yaw = sys_yaw+PI;
+
+    const double raw_best_yaw = best_yaw;
+    const double raw_absolute_yaw = sys_yaw + raw_best_yaw + PI;
+    double selected_error = min_error;
+    int candidates_in_band = 0;
+    for(const auto &candidate : yaw_candidates){
+        if(candidate.reprojection_error <= min_error + YAW_ERROR_BAND_PX){
+            ++candidates_in_band;
+        }
+    }
+
+    // 位置链与yaw搜索相互独立。用上一帧模型中位置最接近的装甲板yaw
+    // 作为连续性参考，仅在重投影误差接近最优值的候选之间消除跳变。
+    const Armor *reference_armor = nullptr;
+    double reference_position_distance = 0.0;
+    if(ENABLE_YAW_CONTINUITY && !reference_armors.empty()){
+        reference_armor = &reference_armors.front();
+        double min_position_error =
+            (armor.abs_pose - reference_armor->abs_pose).squaredNorm();
+        for(const auto &candidate_reference : reference_armors){
+            double position_error =
+                (armor.abs_pose - candidate_reference.abs_pose).squaredNorm();
+            if(position_error < min_position_error){
+                min_position_error = position_error;
+                reference_armor = &candidate_reference;
+            }
+        }
+        reference_position_distance = std::sqrt(min_position_error);
+
+        double min_yaw_distance = std::numeric_limits<double>::max();
+        selected_error = std::numeric_limits<double>::max();
+        for(const auto &candidate : yaw_candidates){
+            if(candidate.reprojection_error > min_error + YAW_ERROR_BAND_PX){
+                continue;
+            }
+
+            double yaw_distance = std::abs(
+                _std_radian(candidate.absolute_yaw - reference_armor->predict_yaw));
+            if(yaw_distance < min_yaw_distance ||
+               (std::abs(yaw_distance - min_yaw_distance) < 1e-9 &&
+                candidate.reprojection_error < selected_error)){
+                min_yaw_distance = yaw_distance;
+                selected_error = candidate.reprojection_error;
+                best_yaw = candidate.relative_yaw;
+            }
+        }
+    }
+
+    armor.yaw = sys_yaw + best_yaw + PI;
+    armor.predict_yaw = sys_yaw +  PI;
     armor.re_points = Reprojection(best_yaw);
+
+    if(debug_info){
+        debug_info->valid = true;
+        debug_info->has_reference = reference_armor != nullptr;
+        debug_info->candidates_in_band = candidates_in_band;
+        debug_info->armor_number = armor.number;
+        debug_info->error_band = YAW_ERROR_BAND_PX;
+        debug_info->minimum_error = min_error;
+        debug_info->selected_error = selected_error;
+        debug_info->raw_relative_yaw = raw_best_yaw;
+        debug_info->raw_absolute_yaw = raw_absolute_yaw;
+        debug_info->selected_relative_yaw = best_yaw;
+        debug_info->selected_absolute_yaw = armor.yaw;
+        cv::cv2eigen(rvec, debug_info->rotation_vector);
+        debug_info->camera_pose = xyz_in_camera;
+        debug_info->gimbal_pose = armor.gim_pose;
+        debug_info->world_pose = armor.abs_pose;
+        debug_info->raw_reprojection_points = Reprojection(raw_best_yaw);
+
+        if(reference_armor){
+            debug_info->reference_yaw = reference_armor->predict_yaw;
+            debug_info->reference_position_distance = reference_position_distance;
+        }
+
+        debug_info->candidate_relative_yaws.reserve(yaw_candidates.size());
+        debug_info->candidate_errors.reserve(yaw_candidates.size());
+        for(const auto &candidate : yaw_candidates){
+            debug_info->candidate_relative_yaws.push_back(candidate.relative_yaw);
+            debug_info->candidate_errors.push_back(candidate.reprojection_error);
+        }
+
+        int alternative_index = -1;
+        double alternative_error = std::numeric_limits<double>::max();
+        for(size_t i = 0; i < yaw_candidates.size(); ++i){
+            const bool left_ok = i == 0 ||
+                yaw_candidates[i].reprojection_error <=
+                    yaw_candidates[i - 1].reprojection_error;
+            const bool right_ok = i + 1 == yaw_candidates.size() ||
+                yaw_candidates[i].reprojection_error <=
+                    yaw_candidates[i + 1].reprojection_error;
+            const double separation = std::abs(_std_radian(
+                yaw_candidates[i].absolute_yaw - raw_absolute_yaw));
+            if(left_ok && right_ok &&
+               separation >= tools::D2R(JUMP_BRANCH_MIN_SEPARATION_DEG) &&
+               yaw_candidates[i].reprojection_error < alternative_error){
+                alternative_index = static_cast<int>(i);
+                alternative_error = yaw_candidates[i].reprojection_error;
+            }
+        }
+
+        if(alternative_index >= 0){
+            const auto &alternative = yaw_candidates[alternative_index];
+            debug_info->has_alternative = true;
+            debug_info->alternative_relative_yaw = alternative.relative_yaw;
+            debug_info->alternative_error = alternative.reprojection_error;
+            debug_info->alternative_error_delta =
+                alternative.reprojection_error - min_error;
+            debug_info->alternative_yaw_separation = std::abs(_std_radian(
+                alternative.absolute_yaw - raw_absolute_yaw));
+            debug_info->ambiguous =
+                alternative.reprojection_error <= min_error + YAW_ERROR_BAND_PX;
+
+            if(debug_info->ambiguous){
+                const double error_closeness = std::clamp(
+                    1.0 - debug_info->alternative_error_delta /
+                              YAW_ERROR_BAND_PX,
+                    0.0, 1.0);
+                const double separation_factor = std::clamp(
+                    debug_info->alternative_yaw_separation /
+                        tools::D2R(30.0),
+                    0.0, 1.0);
+                debug_info->jump_risk = error_closeness * separation_factor;
+            }
+        }
+
+        debug_info->continuity_changed_branch =
+            reference_armor != nullptr &&
+            std::abs(_std_radian(armor.yaw - raw_absolute_yaw)) >=
+                tools::D2R(JUMP_BRANCH_MIN_SEPARATION_DEG);
+        if(debug_info->continuity_changed_branch){
+            debug_info->jump_risk = 1.0;
+        }
+    }
 }
 
 vector<Point2f> Slover::Reprojection(const double &yaw){

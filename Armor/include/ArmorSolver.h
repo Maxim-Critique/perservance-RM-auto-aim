@@ -11,6 +11,40 @@
 using namespace std;
 using namespace cv;
 
+struct PnPDebugInfo
+{
+    bool valid = false;
+    bool has_reference = false;
+    bool has_alternative = false;
+    bool ambiguous = false;
+    bool continuity_changed_branch = false;
+    int candidates_in_band = 0;
+
+    string armor_number;
+    double error_band = 0.0;
+    double minimum_error = 0.0;
+    double selected_error = 0.0;
+    double raw_relative_yaw = 0.0;
+    double raw_absolute_yaw = 0.0;
+    double selected_relative_yaw = 0.0;
+    double selected_absolute_yaw = 0.0;
+    double reference_yaw = 0.0;
+    double reference_position_distance = 0.0;
+    double alternative_relative_yaw = 0.0;
+    double alternative_error = 0.0;
+    double alternative_error_delta = 0.0;
+    double alternative_yaw_separation = 0.0;
+    double jump_risk = 0.0;
+
+    Eigen::Vector3d rotation_vector = Eigen::Vector3d::Zero();
+    Eigen::Vector3d camera_pose = Eigen::Vector3d::Zero();
+    Eigen::Vector3d gimbal_pose = Eigen::Vector3d::Zero();
+    Eigen::Vector3d world_pose = Eigen::Vector3d::Zero();
+    vector<double> candidate_relative_yaws;
+    vector<double> candidate_errors;
+    vector<Point2f> raw_reprojection_points;
+};
+
 class Slover
 {
 public:
@@ -19,7 +53,9 @@ public:
     // 更新状态
     void UpdateStatus(Data_Save ds);
     // 解算主接口
-    void Solve(Armor &armor);
+    void Solve(
+        Armor &armor, const Armors &reference_armors = {},
+        PnPDebugInfo *debug_info = nullptr);
     // BuffPNP
     void BuffPnP(vector<Point2f> Buff_points, Point3d &pose, Point3d &Rpose, Point3d &Aimpose, double &roll, double &yaw);
 private:

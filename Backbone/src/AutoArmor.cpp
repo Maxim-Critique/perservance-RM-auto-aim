@@ -3,22 +3,31 @@
 AutoArmor::AutoArmor(){
     readYAML(YamlPath);
     find_ptr = std::make_unique<ArmorDetector>(
-        "../model/mlp.onnx", "../model/label.txt", 0.7,
-        std::vector<std::string>{"negative"});
+        "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
+        std::vector<std::string>{"negative","outpost","base"});
     planner_ptr = std::make_unique<Planner>();
     solve_ptr = std::make_unique<Slover>();
     last_time = std::chrono::steady_clock::now()-std::chrono::seconds(4);
+    time_interval = 4.0; 
 }
 bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     dg.Vision2Control();
+    if(ds.armor_or_buff != last_mode_){
+        if(ds.armor_or_buff == 3) find_ptr = std::make_unique<ArmorDetector>(
+            "../model/outpost.onnx", "../model/label.txt", 0.7, 100,
+            std::vector<std::string>{"negative","base"});
+        else find_ptr = std::make_unique<ArmorDetector>(
+            "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
+            std::vector<std::string>{"negative","outpost","base"});
+        last_mode_ = ds.armor_or_buff;
+    }
 
-    // 一体化识别：灯条检测 + 装甲板匹配 + 数字分类 + 可视化
+    
     auto armors = find_ptr->Detect(img, ds.color);
     if(armors.empty())return false;
-
     auto armors_ = ChooseProcess(armors,ds);
     if(armors_.empty())return false;
-    if(show_)ShowArmors(armors_,img);
+    if(show)ShowArmors(armors_,img);
     auto model = aim_ptr->Estimate(armors_, time_interval);
     auto gimbal_angle = planner_ptr->TrajectoryPlanning(model);
     Transmit(gimbal_angle,ds,dg);
@@ -29,12 +38,11 @@ void AutoArmor::Transmit(const Gimbal_Angle &gimbal_angle,const Data_Save &ds,Da
     int32_t yaw = (tools::R2D(gimbal_angle.manage_yaw) + compensate_yaw) * 1e4;
     int32_t pitch = (tools::R2D(gimbal_angle.target_pitch) + compensate_pitch) * 1e4;
     int32_t yaw_val = tools::R2D(gimbal_angle.yaw_vel)*1e4;
-    bool yaw_delta = abs(tools::R2D(gimbal_angle.target_yaw) + compensate_yaw - tools::R2D(ds.camera_yaw_angle)) < 0.2;
-    bool pitch_delta = abs(tools::R2D(gimbal_angle.target_pitch) + compensate_pitch - tools::R2D(ds.camera_pitch_angle)) < 0.2;
+    bool yaw_delta = abs(tools::R2D(gimbal_angle.target_yaw) + compensate_yaw - tools::R2D(ds.camera_yaw_angle)) < 1.5;
+    bool pitch_delta = abs(tools::R2D(gimbal_angle.target_pitch) + compensate_pitch - tools::R2D(ds.camera_pitch_angle)) < 1.5;
     bool fire_delta = (yaw_delta && pitch_delta);
-    if(fire_delta) dg.Vision2Control(yaw,pitch,yaw_val,0,1,2);
-    else  dg.Vision2Control(yaw,pitch,yaw_val,0,1,0);
-
+    dg.Vision2Control(yaw,pitch,m_aim_id,1,fire_delta);
+    
 }
 
 // 处理倒影
@@ -53,11 +61,11 @@ Armors AutoArmor::ChooseProcess(Armors &armors,const Data_Save &ds){
     time_interval = (ds.timestamp-last_time).count() / 1e9;
     solve_ptr->UpdateStatus(ds);
 
-    if(time_interval>1|| !aim_ptr){
+    if(time_interval>0.5|| !aim_ptr){
         for(auto armor : armors){
             solve_ptr->Solve(armor);
-            if(armor.gim_pose.norm()<7){
-                armors_.push_back(armor);
+            if(armor.gim_pose.norm()<12){
+                armors_.push_back(armor); 
                 aim_ptr = std::make_unique<Aim>(armor);
                 last_time = ds.timestamp;
                 break;
@@ -66,10 +74,18 @@ Armors AutoArmor::ChooseProcess(Armors &armors,const Data_Save &ds){
     }else{
         if(!aim_ptr)return armors_;
 
+        // 使用上一帧后验状态外推到当前时刻。所有当前检测共用这份快照，
+        // 避免同一帧内多块装甲板依次覆盖yaw连续性参考。
+        Armors reference_armors;
+        if(aim_ptr->m_model_observer && !aim_ptr->m_model_observer->is_lost){
+            auto reference_model = aim_ptr->createModel(aim_ptr->target_state);
+            reference_armors = reference_model->GetArmors(time_interval);
+        }
+
         for(auto armor : armors){
             if(armor.number == aim_ptr->aim_id){
-                solve_ptr->Solve(armor);
-                if(armor.gim_pose.norm()<7){
+                solve_ptr->Solve(armor, reference_armors);
+                if(armor.gim_pose.norm()<12){
                     armors_.push_back(armor);
                     last_time = ds.timestamp;
                 }
@@ -79,7 +95,7 @@ Armors AutoArmor::ChooseProcess(Armors &armors,const Data_Save &ds){
             }
         }
     }
-
+    // if(!armors_.empty())m_aim_id = FoundID(aim_ptr->aim_id);
     return armors_;
 }
 
@@ -100,7 +116,7 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
         YAML::Node config = YAML::LoadFile(filename);
         compensate_pitch = config["Transmit"]["compensate_pitch"].as<double>();
         compensate_yaw = config["Transmit"]["compensate_yaw"].as<double>();
-        show_ = config["Camera"]["show"].as<int>();
+        show = config["Camera"]["show"].as<int>();
     } catch (const YAML::Exception& e) {
         throw std::runtime_error("YAML Error: " + std::string(e.what()) + "AutoArmor");
     }

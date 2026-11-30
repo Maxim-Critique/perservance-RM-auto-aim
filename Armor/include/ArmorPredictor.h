@@ -6,7 +6,7 @@
 #include <Eigen/Dense>
 #include "ArmorTypes.h"
 #include <algorithm>
-#include "math.hpp"
+#include "math_tools.hpp"
 
 /**
  * @brief 运动学状态

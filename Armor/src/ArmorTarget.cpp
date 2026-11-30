@@ -1,6 +1,7 @@
 #include "ArmorTarget.h"
 #include "logger.hpp"
-#include "math.hpp"
+#include "math_tools.hpp"
+
 
 Aim::Aim(Armor armor){
     aim_id = armor.number;
@@ -72,6 +73,7 @@ void Aim::visualizeState(const Armors &detected_armors, double dt)
     cv::putText(canvas, "Filtered", cv::Point(740, 779), cv::FONT_HERSHEY_SIMPLEX, 0.4, cv::Scalar(0, 0, 0), 1);
 
     cv::imshow("Motion State", canvas);
+    cv::waitKey(1);
 }
 
 std::shared_ptr<KinematicModel> Aim::createModel(const Eigen::VectorXd &state) const
@@ -102,6 +104,7 @@ void Aim::Resolve(const Armors &armors, double time)
     vector<int> match;
     for (const auto& [key, value] : armor_match) match.push_back(value);
     target_state = m_model_observer->update(armors, match);
+    
 }
 
 void Aim::InitEKF(Armor armor){
@@ -132,11 +135,9 @@ Eigen::MatrixXd Aim::GetScoreMat(const Armors &detect_armors, const Armors &pred
             const auto &detect = detect_armors[i].abs_pose;
             const auto &standard = predict_armors[j].abs_pose;
             // xy平面距离
-            negative_score(i * n + j, 0) = std::hypot(detect.x() - standard.x(), detect.y() - standard.y());
-            // z轴距离
-            negative_score(i * n + j, 1) = std::abs(detect.z() - standard.z());
+            negative_score(i * n + j, 0) = (detect - standard).norm();
             // 角度差
-            negative_score(i * n + j, 2) = 4 * std::abs(_std_radian(detect_armors[i].yaw - predict_armors[j].predict_yaw));
+            negative_score(i * n + j, 2) = std::abs(_std_radian(detect_armors[i].yaw - predict_armors[j].predict_yaw));
         }
     }
 
