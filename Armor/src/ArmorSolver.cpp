@@ -14,7 +14,7 @@ constexpr bool ENABLE_YAW_CONTINUITY = true;
 // The PPT threshold is a per-image-point pixel error. The yaw sweep used to
 // compare it with the sum of all four corner errors, making 0.4 px four times
 // stricter than intended and excluding the second planar-PnP branch.
-constexpr double YAW_ERROR_BAND_PX = 0.4;
+constexpr double YAW_ERROR_BAND_PX = 0.3;
 constexpr double JUMP_BRANCH_MIN_SEPARATION_DEG = 5.0;
 
 struct YawCandidate
