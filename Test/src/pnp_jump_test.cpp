@@ -173,7 +173,7 @@ void DrawErrorPlot(
 {
     cv::rectangle(canvas, area, cv::Scalar(32, 32, 32), cv::FILLED);
     cv::rectangle(canvas, area, cv::Scalar(90, 90, 90), 1);
-    cv::putText(canvas, "Yaw reprojection-error curve", cv::Point(area.x + 10, area.y + 20),
+    cv::putText(canvas, "Yaw mean reprojection-error curve", cv::Point(area.x + 10, area.y + 20),
                 cv::FONT_HERSHEY_SIMPLEX, 0.48, cv::Scalar(230, 230, 230),
                 1, cv::LINE_AA);
 
@@ -320,13 +320,13 @@ cv::Mat BuildDashboard(
         15, y);
     PutLine(
         canvas,
-        cv::format("raw yaw:%7.2f deg  min error:%8.4f px(sum)",
+        cv::format("raw yaw:%7.2f deg  min error:%8.4f px(mean)",
                    WrappedDegrees(debug.raw_absolute_yaw),
                    debug.minimum_error),
         15, y, cv::Scalar(80, 120, 255));
     PutLine(
         canvas,
-        cv::format("selected:%7.2f deg  selected error:%8.4f",
+        cv::format("selected:%7.2f deg  selected error:%8.4f px(mean)",
                    WrappedDegrees(debug.selected_absolute_yaw),
                    debug.selected_error),
         15, y, cv::Scalar(80, 255, 80));
@@ -355,7 +355,7 @@ cv::Mat BuildDashboard(
     }
     PutLine(
         canvas,
-        cv::format("candidate band: error <= min + %.2f px, count:%d",
+        cv::format("candidate band: mean error <= min + %.2f px, count:%d",
                    debug.error_band, debug.candidates_in_band),
         15, y);
     PutLine(

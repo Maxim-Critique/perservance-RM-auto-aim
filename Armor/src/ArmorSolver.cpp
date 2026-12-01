@@ -11,6 +11,9 @@
 namespace
 {
 constexpr bool ENABLE_YAW_CONTINUITY = true;
+// The PPT threshold is a per-image-point pixel error. The yaw sweep used to
+// compare it with the sum of all four corner errors, making 0.4 px four times
+// stricter than intended and excluding the second planar-PnP branch.
 constexpr double YAW_ERROR_BAND_PX = 0.4;
 constexpr double JUMP_BRANCH_MIN_SEPARATION_DEG = 5.0;
 
@@ -103,6 +106,7 @@ void Slover::Solve(
         for (int j = 0; j < 4; j++) {
             error += sqrt(pow(armor.points[j].x - image_points[j].x, 2) + pow(armor.points[j].y - image_points[j].y, 2));
         }
+        error /= 4.0;
         if(error<min_error){
             min_error = error;
             best_yaw = yaw;
