@@ -7,7 +7,7 @@ std::unique_ptr<ExtendedKalmanFilter::UpdateStrategy>
 ExtendedKalmanFilter::createStrategy(const UpdateStrategy::Data& data) {
     if (armor_number_ == "outpost") return std::make_unique<OutpostStrategy>();
 
-    size_t n = data.match_indices.size();
+    size_t n = data.armor_matches.size();
     if (n == 1) return std::make_unique<SingleArmorStrategy>();
     if (n == 2) return std::make_unique<DualArmorStrategy>();
     
@@ -18,8 +18,9 @@ ExtendedKalmanFilter::createStrategy(const UpdateStrategy::Data& data) {
 void ExtendedKalmanFilter::SingleArmorStrategy::configure(
     const Eigen::VectorXd& x_pri, const Data& data) {
     x = x_pri;
-    armor = data.armors[0];
-    index = data.match_indices[0];
+    const auto& match = *data.armor_matches.begin();
+    armor = data.armors.at(match.first);
+    index = match.second;
     
 }
 
@@ -59,8 +60,9 @@ ExtendedKalmanFilter::SingleArmorStrategy::compute() {
 void ExtendedKalmanFilter::OutpostStrategy::configure(
     const Eigen::VectorXd& x_pri, const Data& data) {
     x = x_pri;
-    armor = data.armors[0];
-    index = data.match_indices[0];
+    const auto& match = *data.armor_matches.begin();
+    armor = data.armors.at(match.first);
+    index = match.second;
 }
 
 std::tuple<Eigen::VectorXd, Eigen::MatrixXd, Eigen::MatrixXd>
@@ -99,10 +101,12 @@ ExtendedKalmanFilter::OutpostStrategy::compute() {
 void ExtendedKalmanFilter::DualArmorStrategy::configure(
     const Eigen::VectorXd& x_pri, const Data& data) {
     x = x_pri;
-    armor1 = data.armors[0];
-    armor2 = data.armors[1];
-    index1 = data.match_indices[0];
-    index2 = data.match_indices[1];
+    auto match = data.armor_matches.begin();
+    armor1 = data.armors.at(match->first);
+    index1 = match->second;
+    ++match;
+    armor2 = data.armors.at(match->first);
+    index2 = match->second;
 }
 
 std::tuple<Eigen::VectorXd, Eigen::MatrixXd, Eigen::MatrixXd> 
@@ -231,14 +235,14 @@ Eigen::VectorXd ExtendedKalmanFilter::predict(double dt) {
     return x_pri;
 }
 
-Eigen::VectorXd ExtendedKalmanFilter::update(const Armors& armors, const std::vector<int>& match_indices) {
+Eigen::VectorXd ExtendedKalmanFilter::update(const Armors& armors, const std::map<int, int>& armor_matches) {
     
-    if (match_indices.empty()) {
+    if (armor_matches.empty()) {
         is_lost = true;
         return x_pri;
     }
     // 准备策略数据
-    UpdateStrategy::Data data{armors, match_indices};
+    UpdateStrategy::Data data{armors, armor_matches};
     
     // 创建策略
     auto strategy = createStrategy(data);
@@ -255,16 +259,20 @@ Eigen::VectorXd ExtendedKalmanFilter::update(const Armors& armors, const std::ve
     x_post = x_pri + K * residual;
     P_post = (I - K * H) * P_pri * (I - K * H).transpose() + K * R * K.transpose();
     
-    NIS(strategy->compute());   
+    NIS({residual, H, R});
     return x_post;
 }
 
 // NIS检验，新息卡方检验
 void ExtendedKalmanFilter::NIS(std::tuple<Eigen::VectorXd, Eigen::MatrixXd, Eigen::MatrixXd> compute){
     auto [residual, H, R] = compute;
-    Eigen::MatrixXd S = H * P_post * H.transpose() + R;
+    Eigen::MatrixXd S = H * P_pri * H.transpose() + R;
     double nis = residual.transpose() * S.inverse() * residual;
-    bool exceeded = nis > nis_threshold;
+    constexpr double nis_threshold_4d = 9.4877;
+    constexpr double nis_threshold_8d = 15.5073;
+    const double threshold = residual.size() <= 4
+        ? nis_threshold_4d : nis_threshold_8d;
+    bool exceeded = !std::isfinite(nis) || nis > threshold;
     // 更新历史记录
     nis_history_.push_back(exceeded);
     if (nis_history_.size() > nis_window) {

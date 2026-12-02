@@ -49,7 +49,7 @@ int main()
     auto exposure_buff = yaml["Camera"]["exposure_buff"].as<double>();
     auto show = yaml["Camera"]["show"].as<int>();
     tools::Exiter exiter;
-    std::unique_ptr<io::HikRobot> camera_ = std::make_unique<io::HikRobot>(exposure_buff, 0, "2bdf:0001");
+    std::unique_ptr<io::HikRobot> camera_ = std::make_unique<io::HikRobot>(exposure_armor, 0, "2bdf:0001");
     std::unique_ptr<io::SerialPort> serial_ = std::make_unique<io::SerialPort>("/dev/ttyACM0");
     std::unique_ptr<io::ROS2>ros2_ = std::make_unique<io::ROS2>();
     std::unique_ptr<AutoArmor> armor_ = std::make_unique<AutoArmor>();
@@ -58,7 +58,7 @@ int main()
     std::unique_ptr<io::USBCamera> usb_camera2 = std::make_unique<io::USBCamera>("video2", YamlPath);
     std::unique_ptr<Omniperception::Perceptron> perceptron; 
     Mat img;time_point t;Data_Save ds;Data_Get dg;
-    bool last_mode = false;
+    int last_mode = -1;
     tools::Recorder recorder(165);  // 30fps录制
 
     while(!exiter.exit()){
@@ -69,15 +69,17 @@ int main()
         if(!ds.armor_or_buff||ds.armor_or_buff == 3){
             if(ds.armor_or_buff != last_mode) camera_->SetExposure(exposure_armor);
             armor_->AutoAim(img,ds,dg);
+            const bool safety_suppressed = armor_->SafetySuppressed();
             if(!perceptron) perceptron = std::make_unique<Omniperception::Perceptron>(usb_camera0.get(), usb_camera2.get(), ds.color, YamlPath);
             auto& state = AimStateMachine::Instance();
-            if(state.NeedPerceptron(dg)){
+            if(!safety_suppressed && state.NeedPerceptron(dg)){
                 auto list = perceptron->GetDetectionQueue();
                 if(!list.empty()) dg.Vision2Control((tools::R2D(_std_radian(ds.camera_yaw_angle+ list[0].delta_yaw)))*1e4,tools::R2D(list[0].delta_pitch)*1e4,0,2,0);
                 ros2_->publish(ds.go_back);
             }else if(ds.go_back == 1) ros2_->publish(1);
             else ros2_->publish(0);
-            state.Step(t, dg);
+            if(safety_suppressed) state.Suppress(dg);
+            else state.Step(t, dg);
             perceptron->SetActive(state.UsbActive());
         }else{
             if(ds.armor_or_buff != last_mode) camera_->SetExposure(exposure_buff);
@@ -85,13 +87,13 @@ int main()
             buff_->AutoAim(img,ds,dg);
         }
 
-        last_mode = ds.armor_or_buff;
-        tools::logger()->info("ds.go_back {} ,mode {}",ds.go_back,ds.armor_or_buff);
+        last_mode = static_cast<int>(ds.armor_or_buff);
+        tools::logger()->debug("ds.go_back {} ,mode {}",ds.go_back,ds.armor_or_buff);
 
         std::vector<int16_t> received_data = ros2_->subscribe_autoaim_target();
         if(!received_data.empty()) {
             dg.Nav2Control(received_data[0],received_data[1]);
-            tools::logger()->info("received_data {} {}",received_data[0],received_data[1]);
+            tools::logger()->debug("received_data {} {}",received_data[0],received_data[1]);
         }
 
         serial_->SendData(dg);

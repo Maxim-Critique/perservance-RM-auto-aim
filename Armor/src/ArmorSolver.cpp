@@ -6,15 +6,14 @@
 #include <algorithm>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <string>
 
 namespace
 {
 constexpr bool ENABLE_YAW_CONTINUITY = true;
-// The PPT threshold is a per-image-point pixel error. The yaw sweep used to
-// compare it with the sum of all four corner errors, making 0.4 px four times
-// stricter than intended and excluding the second planar-PnP branch.
-constexpr double YAW_ERROR_BAND_PX = 0.4;
+// This is a per-image-point mean pixel error.  The threshold itself is loaded
+// from YAML so it can be measured on the real camera without recompiling.
 constexpr double JUMP_BRANCH_MIN_SEPARATION_DEG = 5.0;
 
 struct YawCandidate
@@ -49,9 +48,25 @@ Slover::Slover()
     Eigen::Matrix<double, 1, 5> distort_coeffs(distort_coeffs_data.data());
     cv::eigen2cv(camera_matrix, camera_matrix_);
     cv::eigen2cv(distort_coeffs, distort_coeffs_);
+    const YAML::Node pnp_config = yaml["PnP"];
+    const YAML::Node pnp_band = pnp_config
+        ? pnp_config["yaw_error_band_px"] : YAML::Node();
+    yaw_error_band_px_ = pnp_band ? pnp_band.as<double>() : 0.3;
+    if(!std::isfinite(yaw_error_band_px_) || yaw_error_band_px_ <= 0.0){
+        throw std::runtime_error(
+            "PnP.yaw_error_band_px must be finite and positive");
+    }
     world_points_big = GetWorldPoints(0.115,0.025);
     world_points_small = GetWorldPoints(0.065,0.025);
     p_t_camera2gimbal_ = R_camera2gimbal_.transpose() * t_camera2gimbal_;
+}
+
+void Slover::SetYawErrorBand(double pixels){
+    if(!std::isfinite(pixels) || pixels <= 0.0){
+        throw std::invalid_argument(
+            "PnP yaw error band must be finite and positive");
+    }
+    yaw_error_band_px_ = pixels;
 }
 
 void Slover::UpdateStatus(Data_Save ds){
@@ -73,7 +88,7 @@ void Slover::UpdateStatus(Data_Save ds){
 }
     
 
-void Slover::Solve(
+bool Slover::Solve(
     Armor &armor, const Armors &reference_armors,
     PnPDebugInfo *debug_info){
     if(debug_info){
@@ -86,9 +101,25 @@ void Slover::Solve(
         world_points = world_points_small;
     }
     is_outpost_ = armor.number == "outpost";
-    cv::solvePnP(world_points, armor.points, camera_matrix_, distort_coeffs_, rvec, tvec, false, cv::SOLVEPNP_IPPE);
+    if(armor.points.size() != world_points.size()){
+        return false;
+    }
+    bool solved = false;
+    try{
+        solved = cv::solvePnP(
+            world_points, armor.points, camera_matrix_, distort_coeffs_,
+            rvec, tvec, false, cv::SOLVEPNP_IPPE);
+    }catch(const cv::Exception &){
+        return false;
+    }
+    if(!solved || rvec.empty() || tvec.empty()){
+        return false;
+    }
     Eigen::Vector3d xyz_in_camera;
     cv::cv2eigen(tvec, xyz_in_camera);
+    if(!xyz_in_camera.allFinite()){
+        return false;
+    }
     armor.gim_pose = R_camera2gimbal_ * xyz_in_camera + t_camera2gimbal_;
     armor.abs_pose = R_gimbal2world_ * armor.gim_pose;
     armor.abs_ypd = tools::xyz2ypd(armor.abs_pose);
@@ -119,7 +150,7 @@ void Slover::Solve(
     double selected_error = min_error;
     int candidates_in_band = 0;
     for(const auto &candidate : yaw_candidates){
-        if(candidate.reprojection_error <= min_error + YAW_ERROR_BAND_PX){
+        if(candidate.reprojection_error <= min_error + yaw_error_band_px_){
             ++candidates_in_band;
         }
     }
@@ -145,7 +176,7 @@ void Slover::Solve(
         double min_yaw_distance = std::numeric_limits<double>::max();
         selected_error = std::numeric_limits<double>::max();
         for(const auto &candidate : yaw_candidates){
-            if(candidate.reprojection_error > min_error + YAW_ERROR_BAND_PX){
+            if(candidate.reprojection_error > min_error + yaw_error_band_px_){
                 continue;
             }
 
@@ -170,7 +201,7 @@ void Slover::Solve(
         debug_info->has_reference = reference_armor != nullptr;
         debug_info->candidates_in_band = candidates_in_band;
         debug_info->armor_number = armor.number;
-        debug_info->error_band = YAW_ERROR_BAND_PX;
+        debug_info->error_band = yaw_error_band_px_;
         debug_info->minimum_error = min_error;
         debug_info->selected_error = selected_error;
         debug_info->raw_relative_yaw = raw_best_yaw;
@@ -224,12 +255,12 @@ void Slover::Solve(
             debug_info->alternative_yaw_separation = std::abs(_std_radian(
                 alternative.absolute_yaw - raw_absolute_yaw));
             debug_info->ambiguous =
-                alternative.reprojection_error <= min_error + YAW_ERROR_BAND_PX;
+                alternative.reprojection_error <= min_error + yaw_error_band_px_;
 
             if(debug_info->ambiguous){
                 const double error_closeness = std::clamp(
                     1.0 - debug_info->alternative_error_delta /
-                              YAW_ERROR_BAND_PX,
+                              yaw_error_band_px_,
                     0.0, 1.0);
                 const double separation_factor = std::clamp(
                     debug_info->alternative_yaw_separation /
@@ -247,6 +278,7 @@ void Slover::Solve(
             debug_info->jump_risk = 1.0;
         }
     }
+    return true;
 }
 
 vector<Point2f> Slover::Reprojection(const double &yaw){

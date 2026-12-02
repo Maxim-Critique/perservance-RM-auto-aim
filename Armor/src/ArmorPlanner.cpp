@@ -2,10 +2,13 @@
 #include <yaml-cpp/yaml.h>
 #include <cmath>
 #include <fstream>
+#include <stdexcept>
 Planner::Planner(){
     YAML::Node config = YAML::LoadFile(YamlPath);
     predict_time = config["Transmit"]["predict_time"].as<double>();
     max_yaw_acc = config["Planer"]["max_yaw_acc"].as<double>();
+    const YAML::Node prefer_node = config["Planer"]["prefer_tracked_armor"];
+    prefer_tracked_armor = prefer_node ? prefer_node.as<bool>() : true;
 }
 
 Gimbal_Angle Planner::ComputeGimbalAngle() {
@@ -38,44 +41,64 @@ Gimbal_Angle Planner::ComputeGimbalAngle() {
     int center_index = (path.size()-1)/2;
 
     auto trajectory_ = GetTrajectory(hit_time);
-    Gimbal_Angle gimbal_angle;
+    debug_info.ballistic_solvable =
+        debug_info.ballistic_solvable && !trajectory_.unsolvable;
+    Gimbal_Angle gimbal_angle{};
     gimbal_angle.target_yaw = path[(path.size()-1)/2].angle;
     gimbal_angle.target_pitch = trajectory_.pitch;
     
     if (selected_poly.isZero()) {
         gimbal_angle.manage_yaw = path[center_index].angle;
         gimbal_angle.yaw_vel = path[center_index].angle_vel;
+        gimbal_angle.yaw_acc = path[center_index].angle_acc;
     } else {
         auto poly_result = EvalPolyAtT(selected_poly, path[center_index].time);
         gimbal_angle.manage_yaw = poly_result.angle;
         gimbal_angle.yaw_vel = poly_result.angle_vel;
+        gimbal_angle.yaw_acc = poly_result.angle_acc;
     }
     return gimbal_angle;
 }
 
 Gimbal_Angle Planner::TrajectoryPlanning(std::shared_ptr<KinematicModel> model){
     m_status = model;
+    debug_info = ArmorPlanDebugInfo{};
     auto trajectory_ = GetTrajectory(0);
+    debug_info.ballistic_solvable = !trajectory_.unsolvable;
     hit_time = trajectory_.fly_time + predict_time;
     
     GetPath();
     FindExtremumPoints();
     
     Gimbal_Angle gimbal_angle = ComputeGimbalAngle();
+
+    int selected_index = -1;
+    int nearest_index = -1;
+    bool used_preferred = false;
+    const Armor selected = SelectArmor(
+        hit_time, &selected_index, &nearest_index, &used_preferred);
+    const Armors predicted = m_status->GetArmors(hit_time);
+    const Armor &nearest = predicted.at(static_cast<size_t>(nearest_index));
+    debug_info.valid = true;
+    debug_info.used_matched_armor = used_preferred;
+    debug_info.preferred_index = m_status->preferred_armor_index;
+    debug_info.selected_index = selected_index;
+    debug_info.legacy_nearest_index = nearest_index;
+    debug_info.selected_x = selected.abs_pose.x();
+    debug_info.selected_y = selected.abs_pose.y();
+    debug_info.selected_z = selected.abs_pose.z();
+    debug_info.selected_yaw = std::atan2(selected.abs_pose.y(), selected.abs_pose.x());
+    debug_info.legacy_nearest_yaw =
+        std::atan2(nearest.abs_pose.y(), nearest.abs_pose.x());
+    debug_info.selection_offset_m =
+        (selected.abs_pose - nearest.abs_pose).norm();
     
     return gimbal_angle;
 }
 
 double Planner::GetGimbalYaw(double time){
-    Armors armors = m_status->GetArmors(time);
-    double min_distance = 100;
-    Eigen::Vector3d point = Eigen::Vector3d::Zero();
-    for(auto armor : armors){
-        if(min_distance > armor.abs_pose.norm()){
-            point = armor.abs_pose;
-            min_distance = armor.abs_pose.norm();
-        } 
-    }
+    const Armor armor = SelectArmor(time);
+    const Eigen::Vector3d point = armor.abs_pose;
     double yaw = std::atan2(point.y(), point.x());
     
     return yaw;
@@ -142,6 +165,9 @@ void Planner::GetPath(){
     for(int i = 0; i < num_points; i++){
         double t = start_time + i * dt;
         double angle = GetGimbalYaw(hit_time + t);
+        if(!angles.empty()){
+            angle = angles.back() + _std_radian(angle - angles.back());
+        }
         angles.push_back(angle);
     }
     
@@ -242,18 +268,62 @@ bool Planner::CheckAccelConstraint(const Eigen::VectorXd& poly, double t0, doubl
 }
 
 tools::Trajectory Planner::GetTrajectory(double time){
-    Armors armors = m_status->GetArmors(time);
-    double min_distance = 100;
-    Eigen::Vector3d point;
-    for(auto armor : armors){
-        if(min_distance > armor.abs_pose.norm()){
-            point = armor.abs_pose;
-            min_distance = armor.abs_pose.norm();
-        } 
+    const Armor armor = SelectArmor(time);
+    const Eigen::Vector3d point = armor.abs_pose;
+    if(!point.allFinite()){
+        throw std::runtime_error("Planner received a non-finite armor pose");
     }
-    auto distance = sqrt(point.x()*point.x()+point.y()*point.y());
+    const double distance = std::hypot(point.x(), point.y());
     
     tools::Trajectory trajectory(bullet_speed, distance, point.z());
+    if(trajectory.unsolvable ||
+       !std::isfinite(trajectory.fly_time) ||
+       !std::isfinite(trajectory.pitch)){
+        // Keep the command finite when the vacuum-ballistic equation has no
+        // real solution.  The test overlay will still expose the geometry;
+        // this fallback must not be treated as a valid firing solution.
+        trajectory.unsolvable = true;
+        trajectory.fly_time = distance / bullet_speed;
+        trajectory.pitch = std::atan2(point.z(), distance);
+    }
     
     return trajectory;
+}
+
+Armor Planner::SelectArmor(
+    double time, int *selected_index, int *nearest_index,
+    bool *used_preferred)
+{
+    if(!m_status){
+        throw std::runtime_error("Planner has no kinematic model");
+    }
+
+    const Armors armors = m_status->GetArmors(time);
+    if(armors.empty()){
+        throw std::runtime_error("Kinematic model returned no armor");
+    }
+
+    int nearest = 0;
+    double nearest_distance = armors.front().abs_pose.squaredNorm();
+    for(size_t i = 1; i < armors.size(); ++i){
+        const double distance = armors[i].abs_pose.squaredNorm();
+        if(distance < nearest_distance){
+            nearest_distance = distance;
+            nearest = static_cast<int>(i);
+        }
+    }
+
+    int selected = nearest;
+    bool preferred_used = false;
+    if(prefer_tracked_armor &&
+       m_status->preferred_armor_index >= 0 &&
+       m_status->preferred_armor_index < static_cast<int>(armors.size())){
+        selected = m_status->preferred_armor_index;
+        preferred_used = true;
+    }
+
+    if(selected_index) *selected_index = selected;
+    if(nearest_index) *nearest_index = nearest;
+    if(used_preferred) *used_preferred = preferred_used;
+    return armors[static_cast<size_t>(selected)];
 }

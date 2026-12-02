@@ -2,9 +2,13 @@
 #define ARMOR_EKF_H
 
 #include <Eigen/Dense>
-#include <vector>
+#include <cstddef>
+#include <deque>
 #include <map>
 #include <memory>
+#include <string>
+#include <tuple>
+#include <vector>
 #include "ArmorTypes.h"
 
 class ExtendedKalmanFilter {
@@ -13,7 +17,7 @@ public:
 
     // 核心接口
     Eigen::VectorXd predict(double dt);
-    Eigen::VectorXd update(const Armors& armors, const std::vector<int>& match_indices);
+    Eigen::VectorXd update(const Armors& armors, const std::map<int, int>& armor_matches);
 
     // NIS检验，新息卡方检验
     void NIS(std::tuple<Eigen::VectorXd, Eigen::MatrixXd, Eigen::MatrixXd> compute);
@@ -35,14 +39,14 @@ private:
     std::deque<bool> nis_history_;                  // NIS历史记录队列
     static constexpr size_t nis_window = 15;        // 历史窗口大小
     static constexpr size_t nis_threshold_count = 7;// 触发阈值次数
-    static constexpr double nis_threshold = 0.511;  // 卡方检验阈值
 
     // 策略基类
     class UpdateStrategy {
     public:
         struct Data {
             const Armors& armors;
-            std::vector<int> match_indices;
+            // detected armor index -> predicted model armor index
+            std::map<int, int> armor_matches;
         };
         virtual ~UpdateStrategy() = default;
         virtual void configure(const Eigen::VectorXd& x_pri, const Data& data) = 0;

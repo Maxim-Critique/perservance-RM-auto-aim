@@ -16,8 +16,22 @@ public:
     void Step(const time_point& now, Data_Get& dg) {
         const uint8_t found = dg.raw_data[18];
         UpdateMode(now, found);
-        if(mode_ == Mode::MainTrack || mode_ == Mode::UsbSearch) last_dg_ = dg;
+        if(mode_ == Mode::MainTrack || mode_ == Mode::UsbSearch) {
+            last_dg_ = dg;
+            // The short target-loss hold may keep the last aiming angles, but
+            // it must never replay a one-frame fire command.
+            last_dg_.raw_data[19] = 0;
+        }
         else if (mode_ == Mode::HoldMain || mode_ == Mode::HoldUsb) dg = last_dg_;     
+    }
+
+    // A deliberate vision safety rejection must never be converted into the
+    // normal 500 ms target-loss hold, which would resend a stale command.
+    void Suppress(Data_Get& dg) {
+        mode_ = Mode::Lost;
+        hold_deadline_ = time_point{};
+        last_dg_.Vision2Control();
+        dg.Vision2Control();
     }
 
     bool UsbActive() const {

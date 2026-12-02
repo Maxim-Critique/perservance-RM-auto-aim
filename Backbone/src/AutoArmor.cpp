@@ -1,4 +1,8 @@
 #include "AutoArmor.h"
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <stdexcept>
 
 AutoArmor::AutoArmor(){
     readYAML(YamlPath);
@@ -11,6 +15,7 @@ AutoArmor::AutoArmor(){
     time_interval = 4.0; 
 }
 bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
+    safety_suppressed_ = false;
     dg.Vision2Control();
     if(ds.armor_or_buff != last_mode_){
         if(ds.armor_or_buff == 3) find_ptr = std::make_unique<ArmorDetector>(
@@ -28,8 +33,128 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     auto armors_ = ChooseProcess(armors,ds);
     if(armors_.empty())return false;
     if(show)ShowArmors(armors_,img);
-    auto model = aim_ptr->Estimate(armors_, time_interval);
-    auto gimbal_angle = planner_ptr->TrajectoryPlanning(model);
+    auto model = aim_ptr->Estimate(armors_, time_interval, show != 0.0);
+    if(!aim_ptr->m_model_observer ||
+       aim_ptr->m_model_observer->is_lost){
+        safety_suppressed_ = true;
+        if(show){
+            cv::putText(
+                img, "COMMAND SUPPRESSED: TRACKER LOST",
+                cv::Point(20, 125), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+        }
+        return false;
+    }
+
+    Gimbal_Angle gimbal_angle{};
+    try{
+        gimbal_angle = planner_ptr->TrajectoryPlanning(model);
+    }catch(const std::exception &error){
+        safety_suppressed_ = true;
+        tools::logger()->error(
+            "Suppress aim command: planner rejected state: {}",
+            error.what());
+        if(show){
+            cv::putText(
+                img, "COMMAND SUPPRESSED: INVALID PLAN",
+                cv::Point(20, 125), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+        }
+        return false;
+    }
+    const auto &plan = planner_ptr->GetDebugInfo();
+    bool has_observation_debug = false;
+    double observed_yaw = 0.0;
+    double model_observation_error =
+        std::numeric_limits<double>::infinity();
+    const Armors current_model_armors = model->GetArmors(0.0);
+    if(plan.valid && plan.selected_index >= 0 &&
+       plan.selected_index < static_cast<int>(current_model_armors.size())){
+        const Armor &selected_model = current_model_armors[
+            static_cast<size_t>(plan.selected_index)];
+        const auto observed = std::min_element(
+            armors_.begin(), armors_.end(),
+            [&](const Armor &lhs, const Armor &rhs) {
+                return (lhs.abs_pose - selected_model.abs_pose)
+                           .squaredNorm() <
+                       (rhs.abs_pose - selected_model.abs_pose)
+                           .squaredNorm();
+            });
+        if(observed != armors_.end()){
+            observed_yaw = std::atan2(
+                observed->abs_pose.y(), observed->abs_pose.x());
+            model_observation_error =
+                (selected_model.abs_pose - observed->abs_pose).norm();
+            has_observation_debug = std::isfinite(model_observation_error);
+        }
+    }
+    const bool model_consistent = has_observation_debug &&
+        model_observation_error <= max_model_observation_error_m;
+    if(show){
+        if(plan.valid){
+            cv::putText(
+                img,
+                cv::format(
+                    "PLAN matched:%s plate:%d legacy:%d offset:%.3fm",
+                    plan.used_matched_armor ? "YES" : "NO",
+                    plan.selected_index, plan.legacy_nearest_index,
+                    plan.selection_offset_m),
+                cv::Point(20, 125), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+            cv::putText(
+                img,
+                cv::format(
+                    "camera:%.2f target:%.2f manage:%.2f deg",
+                    tools::R2D(ds.camera_yaw_angle),
+                    tools::R2D(gimbal_angle.target_yaw),
+                    tools::R2D(gimbal_angle.manage_yaw)),
+                cv::Point(20, 155), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+            cv::putText(
+                img,
+                enable_fire ? "FIRE REQUEST: ENABLED"
+                            : "FIRE REQUEST: DISABLED",
+                cv::Point(20, 185), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                enable_fire ? cv::Scalar(0, 0, 255)
+                            : cv::Scalar(0, 255, 0),
+                2, cv::LINE_AA);
+            if(has_observation_debug){
+                cv::putText(
+                    img,
+                    cv::format(
+                        "observed:%.2f obs-camera:%+.2f plan-obs:%+.2f modelerr:%.3fm",
+                        tools::R2D(observed_yaw),
+                        tools::R2D(_std_radian(
+                            observed_yaw - ds.camera_yaw_angle)),
+                        tools::R2D(_std_radian(
+                            gimbal_angle.manage_yaw - observed_yaw)),
+                        model_observation_error),
+                    cv::Point(20, 215), cv::FONT_HERSHEY_SIMPLEX, 0.60,
+                    cv::Scalar(255, 210, 80), 2, cv::LINE_AA);
+            }
+            if(!model_consistent){
+                cv::putText(
+                    img,
+                    "COMMAND SUPPRESSED: MODEL/OBSERVATION MISMATCH",
+                    cv::Point(20, 245), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                    cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+            }
+        }
+    }
+    if(!model_consistent){
+        safety_suppressed_ = true;
+        static time_point last_warning{};
+        if(last_warning.time_since_epoch().count() == 0 ||
+           std::chrono::duration<double>(
+               ds.timestamp - last_warning).count() >= 1.0){
+            tools::logger()->warn(
+                "Suppress aim command: model-observation error {:.3f} m exceeds {:.3f} m",
+                model_observation_error,
+                max_model_observation_error_m);
+            last_warning = ds.timestamp;
+        }
+        return false;
+    }
     Transmit(gimbal_angle,ds,dg);
     return true;
 }
@@ -37,10 +162,21 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
 void AutoArmor::Transmit(const Gimbal_Angle &gimbal_angle,const Data_Save &ds,Data_Get &dg){
     int32_t yaw = (tools::R2D(gimbal_angle.manage_yaw) + compensate_yaw) * 1e4;
     int32_t pitch = (tools::R2D(gimbal_angle.target_pitch) + compensate_pitch) * 1e4;
-    int32_t yaw_val = tools::R2D(gimbal_angle.yaw_vel)*1e4;
-    bool yaw_delta = abs(tools::R2D(gimbal_angle.target_yaw) + compensate_yaw - tools::R2D(ds.camera_yaw_angle)) < 1.5;
-    bool pitch_delta = abs(tools::R2D(gimbal_angle.target_pitch) + compensate_pitch - tools::R2D(ds.camera_pitch_angle)) < 1.5;
-    bool fire_delta = (yaw_delta && pitch_delta);
+    const auto yaw_error_deg = [&](double desired_yaw) {
+        return std::abs(tools::R2D(_std_radian(
+            desired_yaw + tools::D2R(compensate_yaw) -
+            ds.camera_yaw_angle)));
+    };
+    const bool target_yaw_aligned =
+        yaw_error_deg(gimbal_angle.target_yaw) < 1.5;
+    const bool command_yaw_aligned =
+        yaw_error_deg(gimbal_angle.manage_yaw) < 1.5;
+    bool pitch_delta = std::abs(
+        tools::R2D(gimbal_angle.target_pitch - ds.camera_pitch_angle) +
+        compensate_pitch) < 1.5;
+    const auto &plan = planner_ptr->GetDebugInfo();
+    bool fire_delta = enable_fire && plan.valid && plan.ballistic_solvable &&
+        target_yaw_aligned && command_yaw_aligned && pitch_delta;
     dg.Vision2Control(yaw,pitch,m_aim_id,1,fire_delta);
     
 }
@@ -49,7 +185,7 @@ void AutoArmor::Transmit(const Gimbal_Angle &gimbal_angle,const Data_Save &ds,Da
 void SortArmors(Armors& armors) {
     std::sort(armors.begin(), armors.end(),
         [](const Armor& a, const Armor& b) {
-            return a.points[0].y < b.points[0].y;
+            return a.center.y < b.center.y;
         });
 }
 
@@ -58,16 +194,20 @@ Armors AutoArmor::ChooseProcess(Armors &armors,const Data_Save &ds){
 
     Armors armors_;
     SortArmors(armors);
-    time_interval = (ds.timestamp-last_time).count() / 1e9;
+    time_interval = std::chrono::duration<double>(
+        ds.timestamp - last_time).count();
     solve_ptr->UpdateStatus(ds);
 
     if(time_interval>0.5|| !aim_ptr){
         for(auto armor : armors){
-            solve_ptr->Solve(armor);
-            if(armor.gim_pose.norm()<12){
+            if(!solve_ptr->Solve(armor)) continue;
+            if(armor.gim_pose.allFinite() && armor.gim_pose.norm()<12){
                 armors_.push_back(armor); 
                 aim_ptr = std::make_unique<Aim>(armor);
                 last_time = ds.timestamp;
+                // The new EKF already represents this observation.  Do not
+                // immediately predict it by the whole target-loss interval.
+                time_interval = 0.0;
                 break;
             }
         }
@@ -84,18 +224,18 @@ Armors AutoArmor::ChooseProcess(Armors &armors,const Data_Save &ds){
 
         for(auto armor : armors){
             if(armor.number == aim_ptr->aim_id){
-                solve_ptr->Solve(armor, reference_armors);
-                if(armor.gim_pose.norm()<12){
+                if(!solve_ptr->Solve(armor, reference_armors)) continue;
+                if(armor.gim_pose.allFinite() && armor.gim_pose.norm()<12){
                     armors_.push_back(armor);
                     last_time = ds.timestamp;
                 }
             }
-            if(armors_.size()>2){
+            if(armors_.size() >= 2){
                 break;
             }
         }
     }
-    // if(!armors_.empty())m_aim_id = FoundID(aim_ptr->aim_id);
+    if(!armors_.empty()) m_aim_id = FoundID(aim_ptr->aim_id);
     return armors_;
 }
 
@@ -116,6 +256,19 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
         YAML::Node config = YAML::LoadFile(filename);
         compensate_pitch = config["Transmit"]["compensate_pitch"].as<double>();
         compensate_yaw = config["Transmit"]["compensate_yaw"].as<double>();
+        const YAML::Node enable_fire_node =
+            config["Transmit"]["enable_fire"];
+        enable_fire = enable_fire_node
+            ? enable_fire_node.as<bool>() : false;
+        const YAML::Node max_model_error_node =
+            config["Planer"]["max_model_observation_error_m"];
+        max_model_observation_error_m = max_model_error_node
+            ? max_model_error_node.as<double>() : 0.15;
+        if(!std::isfinite(max_model_observation_error_m) ||
+           max_model_observation_error_m <= 0.0){
+            throw std::runtime_error(
+                "Planer.max_model_observation_error_m must be positive");
+        }
         show = config["Camera"]["show"].as<int>();
     } catch (const YAML::Exception& e) {
         throw std::runtime_error("YAML Error: " + std::string(e.what()) + "AutoArmor");
@@ -125,24 +278,24 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
 
 void AutoArmor::ShowArmors(const Armors &armors,Mat &img){
     for(auto &armor :armors){
-        if(!armor.points.empty()){
+        if(armor.points.size() >= 4){
             for(int i=0;i<4;i++){
                 cv::line(img, armor.points[i], armor.points[(i+1)%4], cv::Scalar(125, 0, 125), 2);
                 cv::putText(img, std::to_string(i), cv::Point(armor.points[i].x + 5, armor.points[i].y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 0, 255), 2);
             }
-            if(!armor.re_points.empty()){
+            if(armor.re_points.size() >= 4){
                 for(int i=0;i<4;i++){
                     cv::line(img, armor.re_points[i],armor.re_points[(i+1)%4],cv::Scalar(0, 255, 0), 2);
                     cv::putText(img, std::to_string(i), cv::Point(armor.re_points[i].x + 5, armor.re_points[i].y - 5), cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(255, 0, 0), 2);
                 }
             }
+            cv::putText(img, cv::format("X:%.2f Y:%.2f Z:%.2f,Yaw:%.1f",
+                armor.gim_pose.x(),
+                armor.gim_pose.y(),
+                armor.gim_pose.z(),
+                tools::R2D(armor.yaw-armor.predict_yaw)),
+                armor.points[1], cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 0), 2);
         }
-        cv::putText(img, cv::format("X:%.2f Y:%.2f Z:%.2f,Yaw:%.1f",
-            armor.gim_pose.x(),
-            armor.gim_pose.y(),
-            armor.gim_pose.z(),
-            tools::R2D(armor.yaw-armor.predict_yaw)),
-            armor.points[1], cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 0), 2);
     }
 
 }

@@ -22,7 +22,8 @@ public:
     // 初始化
     Aim(Armor armor);
     // 主接口
-    std::shared_ptr<KinematicModel> Estimate(const Armors &armors, double &time);
+    std::shared_ptr<KinematicModel> Estimate(
+        const Armors &armors, double &time, bool visualize = false);
     // EKF的主要部分
     void Resolve(const Armors &armors, double time);
     // 匹配装甲板
@@ -43,6 +44,7 @@ public:
     std::shared_ptr<ExtendedKalmanFilter> m_model_observer;      // 状态观测器
     Eigen::VectorXd target_state;                                // EKF状态量
     string aim_id;                                               // 瞄准对象
+    int tracked_model_index = 0;                                // 当前实测装甲对应的模型索引
 private:
     class Match {
     public:

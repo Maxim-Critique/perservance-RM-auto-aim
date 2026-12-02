@@ -53,12 +53,14 @@ public:
     // 更新状态
     void UpdateStatus(Data_Save ds);
     // 解算主接口
-    void Solve(
+    bool Solve(
         Armor &armor, const Armors &reference_armors = {},
         PnPDebugInfo *debug_info = nullptr);
+    void SetYawErrorBand(double pixels);
     // BuffPNP
     void BuffPnP(vector<Point2f> Buff_points, Point3d &pose, Point3d &Rpose, Point3d &Aimpose, double &roll, double &yaw);
 private:
+    double yaw_error_band_px_ = 0.3;
     // 重投影函数
     vector<Point2f> Reprojection(const double &yaw);
     vector<Point3f> world_points;                                        // 装甲板3维坐标

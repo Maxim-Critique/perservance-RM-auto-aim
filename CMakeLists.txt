@@ -23,7 +23,6 @@ find_package(Ceres REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(fmt REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(OPENVINO REQUIRED openvino)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBUSB REQUIRED libusb-1.0)
 find_package(rclcpp REQUIRED)
@@ -48,7 +47,6 @@ include_directories(
     ${YAML_CPP_INCLUDE_DIRS}
     "/opt/MVS/include"
     ${LIBUSB_INCLUDE_DIRS}
-    ${OPENVINO_INCLUDE_DIRS}
     ${rclcpp_INCLUDE_DIRS}
     ${rcl_INCLUDE_DIRS}
     ${rmw_INCLUDE_DIRS}
@@ -102,7 +100,6 @@ target_link_libraries(action
     ${MVS}
     ${YAML_CPP_LIBRARIES}
     ${LIBUSB_LIBRARIES}
-    ${OPENVINO_LIBRARIES}
     ${rclcpp_LIBRARIES}
     ${rcl_LIBRARIES}
     ${rmw_LIBRARIES}
@@ -119,7 +116,6 @@ target_link_libraries(review
     ${MVS}
     ${YAML_CPP_LIBRARIES}
     ${LIBUSB_LIBRARIES}
-    ${OPENVINO_LIBRARIES}
     ${rclcpp_LIBRARIES}
     ${rcl_LIBRARIES}
     ${rmw_LIBRARIES}
@@ -136,7 +132,6 @@ target_link_libraries(pnp_jump_test
     ${MVS}
     ${YAML_CPP_LIBRARIES}
     ${LIBUSB_LIBRARIES}
-    ${OPENVINO_LIBRARIES}
     ${rclcpp_LIBRARIES}
     ${rcl_LIBRARIES}
     ${rmw_LIBRARIES}

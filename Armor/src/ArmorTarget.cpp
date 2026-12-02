@@ -1,6 +1,7 @@
 #include "ArmorTarget.h"
 #include "logger.hpp"
 #include "math_tools.hpp"
+#include <limits>
 
 
 Aim::Aim(Armor armor){
@@ -78,19 +79,32 @@ void Aim::visualizeState(const Armors &detected_armors, double dt)
 
 std::shared_ptr<KinematicModel> Aim::createModel(const Eigen::VectorXd &state) const
 {
+    std::shared_ptr<KinematicModel> model;
     if (aim_id == "outpost")
-        return std::make_shared<OutpostModel>(state);
-    return std::make_shared<StandardModel>(state);
+        model = std::make_shared<OutpostModel>(state);
+    else
+        model = std::make_shared<StandardModel>(state);
+
+    model->preferred_armor_index = tracked_model_index;
+    return model;
 }
 
-std::shared_ptr<KinematicModel> Aim::Estimate(const Armors &armors, double &time){
+std::shared_ptr<KinematicModel> Aim::Estimate(
+    const Armors &armors, double &time, bool visualize){
     Resolve(armors, time);
-    visualizeState(armors, time);
+    if(visualize) visualizeState(armors, time);
     return createModel(target_state);
 }
 
 void Aim::Resolve(const Armors &armors, double time)
 {
+    // Resolve is normally called only after detection and PnP validation, but
+    // keep the tracking API safe if a future caller passes an empty frame.
+    if(armors.empty()){
+        if(m_model_observer) m_model_observer->is_lost = true;
+        return;
+    }
+
     if(m_model_observer->is_lost){
         InitEKF(armors[0]);
         m_model_observer = std::make_shared<ExtendedKalmanFilter>(target_state, aim_id);
@@ -101,13 +115,27 @@ void Aim::Resolve(const Armors &armors, double time)
 
     Eigen::MatrixXd score = GetScoreMat(armors, predicted);
     std::map<int, int> armor_match = m_match.GetMatch(score, 1, prior_status->number);
-    vector<int> match;
-    for (const auto& [key, value] : armor_match) match.push_back(value);
-    target_state = m_model_observer->update(armors, match);
+
+    // Keep the model branch that is backed by the closest real observation.
+    // The planner can then avoid silently aiming at an unobserved synthetic plate.
+    double closest_observation = std::numeric_limits<double>::max();
+    for(const auto &[detection_index, model_index] : armor_match){
+        if(detection_index < 0 ||
+           detection_index >= static_cast<int>(armors.size())){
+            continue;
+        }
+        const double distance = armors[detection_index].abs_pose.norm();
+        if(distance < closest_observation){
+            closest_observation = distance;
+            tracked_model_index = model_index;
+        }
+    }
+    target_state = m_model_observer->update(armors, armor_match);
     
 }
 
 void Aim::InitEKF(Armor armor){
+    tracked_model_index = 0;
     if(aim_id == "outpost"){
         target_state << armor.abs_pose.x() - 0.25 * cos(armor.yaw),0,       // xc,vx                                                     // vx
                 armor.abs_pose.y() - 0.25 * sin(armor.yaw),0,               // yc,vy
@@ -128,8 +156,11 @@ Eigen::MatrixXd Aim::GetScoreMat(const Armors &detect_armors, const Armors &pred
     if (m == 0 || n == 0)
         return Eigen::MatrixXd::Zero(m, n);
 
-    // 1. 计算负向指标矩阵 (m×n × 3)
-    Eigen::Matrix<double, Eigen::Dynamic, 3> negative_score(m * n, 3);
+    // 1. 计算负向指标矩阵 (m×n × 2)
+    // Only two indicators are used: 3-D position distance and yaw difference.
+    // The old unused third column was uninitialized and made matching unstable.
+    Eigen::Matrix<double, Eigen::Dynamic, 2> negative_score =
+        Eigen::Matrix<double, Eigen::Dynamic, 2>::Zero(m * n, 2);
     for (Eigen::Index i = 0; i < m; ++i) {
         for (Eigen::Index j = 0; j < n; ++j) {
             const auto &detect = detect_armors[i].abs_pose;
@@ -137,7 +168,7 @@ Eigen::MatrixXd Aim::GetScoreMat(const Armors &detect_armors, const Armors &pred
             // xy平面距离
             negative_score(i * n + j, 0) = (detect - standard).norm();
             // 角度差
-            negative_score(i * n + j, 2) = std::abs(_std_radian(detect_armors[i].yaw - predict_armors[j].predict_yaw));
+            negative_score(i * n + j, 1) = std::abs(_std_radian(detect_armors[i].yaw - predict_armors[j].predict_yaw));
         }
     }
 
@@ -151,19 +182,22 @@ Eigen::MatrixXd Aim::GetScoreMat(const Armors &detect_armors, const Armors &pred
     const auto col_sums = regular_score.colwise().sum().cwiseMax(1e-10);  // 防止除以零
     const auto score_weight = regular_score.array().rowwise() / col_sums.array();
 
-    Eigen::Vector3d entropy = Eigen::Vector3d::Zero();
+    Eigen::Vector2d entropy = Eigen::Vector2d::Zero();
     for (Eigen::Index i = 0; i < score_weight.rows(); ++i) {
-        for (Eigen::Index j = 0; j < 3; ++j) {
+        for (Eigen::Index j = 0; j < 2; ++j) {
             const double val = score_weight(i, j);
             if (val > 0)
                 entropy(j) -= val * std::log(val);
         }
     }
-    entropy /= std::log(score_weight.rows());
 
-    // 4. 计算最终权重
-    const double denom = std::max(3.0 - entropy.sum(), 1e-10);  // 防止除以零
-    const Eigen::Vector3d weight = (Eigen::Vector3d::Ones() - entropy) / denom;
+    // A single candidate has no meaningful entropy; use equal weights then.
+    Eigen::Vector2d weight = Eigen::Vector2d::Constant(0.5);
+    if (score_weight.rows() > 1) {
+        entropy /= std::log(score_weight.rows());
+        const double denom = std::max(2.0 - entropy.sum(), 1e-10);
+        weight = (Eigen::Vector2d::Ones() - entropy) / denom;
+    }
 
     // 5. 计算匹配得分矩阵 (m×n)
     Eigen::MatrixXd score(m, n);
@@ -205,6 +239,8 @@ std::map<int, int> Aim::Match::GetMatch(Eigen::MatrixXd matrix, double score_max
         this->row_col[i] = -1;
     }
     /// 初始化min
+    this->min = 0.0;
+    this->tmp = 0.0;
     for (Eigen::Index i = 0; i < matrix.rows() && i < m; i++)
     {
         this->min += matrix(i, i);

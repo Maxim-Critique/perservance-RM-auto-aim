@@ -51,32 +51,32 @@ const std::string ARMOR_TYPE_STR[3] = {"small", "large", "invalid"};
 struct Armor
 {
     Armor() = default;
-    Armor(const std::vector<cv::Point2f>& points, ArmorType type)
+    Armor(const std::vector<cv::Point2f>& points, ArmorType type) : Armor()
     {
         this->points = points;
         this->type = type;
-        this->center = cv::Point2f(0.f, 0.f);
         if (!this->points.empty()) {
             for (const auto &point : this->points) {
                 this->center += point;
             }
-            this->center *= 1.0f / 4.0f;
+            this->center *= 1.0f /
+                static_cast<float>(this->points.size());
         }
     }
 
-    cv::Point2f center;
-    double yaw;
-    double predict_yaw;
+    cv::Point2f center{};
+    double yaw = 0.0;
+    double predict_yaw = 0.0;
     // Number part
     cv::Mat number_img;
     std::string number;
-    float confidence;
+    float confidence = 0.0F;
     vector<Point2f> points;
     vector<Point2f> re_points;
-    ArmorType type;
-    Eigen::Vector3d gim_pose;
-    Eigen::Vector3d abs_pose;
-    Eigen::Vector3d abs_ypd;
+    ArmorType type = ArmorType::INVALID;
+    Eigen::Vector3d gim_pose = Eigen::Vector3d::Zero();
+    Eigen::Vector3d abs_pose = Eigen::Vector3d::Zero();
+    Eigen::Vector3d abs_ypd = Eigen::Vector3d::Zero();
 };
 typedef vector<Armor> Armors;
 

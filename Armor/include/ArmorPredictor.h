@@ -28,6 +28,9 @@ public:
     double palstance;               // 角速度
 
     int number;                     // 装甲板数量
+    // Model index matched to a real observation in the current frame.
+    // -1 keeps the legacy "nearest synthetic armor" selection.
+    int preferred_armor_index = -1;
 };
 
 class StandardModel : public KinematicModel

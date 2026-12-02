@@ -14,13 +14,13 @@
 using time_point = std::chrono::steady_clock::time_point;
 
 struct Data_Save {
-    time_point timestamp;
-    double camera_yaw_angle;
-    double camera_pitch_angle;  
-    double camera_roll_angle;
-    double go_back;                 // 自瞄或大符
+    time_point timestamp{};
+    double camera_yaw_angle = 0.0;
+    double camera_pitch_angle = 0.0;
+    double camera_roll_angle = 0.0;
+    double go_back = 0.0;           // 自瞄或大符
     double armor_or_buff = 1;       // 自瞄或大符
-    int color;               // 敌方颜色
+    int color = 0;                   // 敌方颜色
 };
 
 struct Data_Get
@@ -40,11 +40,11 @@ struct Data_Get
 
 struct Gimbal_Angle
 {
-    double target_yaw;        // 目标yaw 
-    double target_pitch;      // 目标pitch
-    double manage_yaw;        // 控制yaw
-    double yaw_vel;           // 控制yaw的速度
-    double yaw_acc;           // 控制yaw的加速度
+    double target_yaw = 0.0;        // 目标yaw
+    double target_pitch = 0.0;      // 目标pitch
+    double manage_yaw = 0.0;        // 控制yaw
+    double yaw_vel = 0.0;           // 控制yaw的速度
+    double yaw_acc = 0.0;           // 控制yaw的加速度
 };
 
 struct Path_Point{

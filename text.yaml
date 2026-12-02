@@ -13,8 +13,18 @@ Transform:
   R_camera2gimbal: [0, 0, 1, -1, 0, 0, 0, -1, 0]
   t_camera2gimbal: [-0.05, -0.05, 0]
 
+PnP:
+  # Mean reprojection error per corner. Tune without recompiling.
+  yaw_error_band_px: 0.3
+
 Planer:
   max_yaw_acc: 100
+  # Suppress a control target if the selected model plate no longer agrees
+  # with a real observation. Normal static tracking should be below ~0.05 m.
+  max_model_observation_error_m: 0.15
+  # true: follow the model armor matched to a real detection;
+  # false: legacy behavior, always choose the nearest synthetic armor.
+  prefer_tracked_armor: true
 
 EKF:
   ProcessNoise:
@@ -25,6 +35,8 @@ Transmit:
   compensate_pitch: 0.8 # 朝上为正
   compensate_yaw: 0.4  # 朝左为正
   predict_time: 0.07
+  # Keep false for camera/gimbal experiments. Set true only after aim validation.
+  enable_fire: false
  
 Buff:
   compensate_pitch: 1.25 # 向上为正

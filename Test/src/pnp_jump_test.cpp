@@ -16,6 +16,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include "ArmorDetector.h"
+#include "ArmorPlanner.h"
 #include "ArmorSolver.h"
 #include "ArmorTarget.h"
 #include "Base.h"
@@ -37,12 +38,23 @@ struct Options
     double pitch_deg = 0.0;
     double roll_deg = 0.0;
     double exposure_us = -1.0;
+    double pnp_band_px = -1.0;
+    bool legacy_nearest = false;
 };
 
 struct SolvedArmor
 {
     Armor armor;
     PnPDebugInfo debug;
+};
+
+struct PlannerSnapshot
+{
+    bool valid = false;
+    double observed_los_yaw = 0.0;
+    double model_observation_error_m = 0.0;
+    Gimbal_Angle command{};
+    ArmorPlanDebugInfo selection;
 };
 
 double WrappedDegrees(double angle)
@@ -60,6 +72,8 @@ void PrintUsage(const char *program)
         << "  --pitch DEG            Fixed gimbal pitch for this bench test\n"
         << "  --roll DEG             Fixed gimbal roll for this bench test\n"
         << "  --exposure US          Override Camera.exposure_armor\n"
+        << "  --pnp-band PX          Override PnP yaw continuity band\n"
+        << "  --legacy-nearest       Use the old nearest-model-plate planner\n"
         << "  -h, --help             Show this help\n";
 }
 
@@ -93,6 +107,14 @@ Options ParseOptions(int argc, char **argv)
             options.roll_deg = std::stod(require_value(arg));
         }else if(arg == "--exposure"){
             options.exposure_us = std::stod(require_value(arg));
+        }else if(arg == "--pnp-band"){
+            options.pnp_band_px = std::stod(require_value(arg));
+            if(!std::isfinite(options.pnp_band_px) ||
+               options.pnp_band_px <= 0.0){
+                throw std::runtime_error("--pnp-band must be positive");
+            }
+        }else if(arg == "--legacy-nearest"){
+            options.legacy_nearest = true;
         }else{
             throw std::runtime_error("Unknown option: " + arg);
         }
@@ -165,7 +187,7 @@ void PutLine(
 {
     cv::putText(canvas, text, cv::Point(x, y), cv::FONT_HERSHEY_SIMPLEX,
                 scale, color, 1, cv::LINE_AA);
-    y += 23;
+    y += 20;
 }
 
 void DrawErrorPlot(
@@ -263,7 +285,8 @@ void DrawErrorPlot(
 
 cv::Mat BuildDashboard(
     const cv::Mat &raw, const cv::Mat &recognized,
-    const SolvedArmor *risk, int detection_count, int enemy_color,
+    const SolvedArmor *risk, const PlannerSnapshot *plan,
+    int detection_count, int enemy_color,
     uint64_t frame_index, double fps)
 {
     cv::Mat canvas(
@@ -358,12 +381,52 @@ cv::Mat BuildDashboard(
         cv::format("candidate band: mean error <= min + %.2f px, count:%d",
                    debug.error_band, debug.candidates_in_band),
         15, y);
-    PutLine(
-        canvas,
-        cv::format("PnP rvec   : %7.3f %7.3f %7.3f rad",
-                   debug.rotation_vector.x(), debug.rotation_vector.y(),
-                   debug.rotation_vector.z()),
-        15, y);
+    if(plan && plan->valid){
+        const auto &selection = plan->selection;
+        PutLine(
+            canvas,
+            cv::format("LOS yaw:%7.2f  target:%7.2f  manage:%7.2f deg",
+                       WrappedDegrees(plan->observed_los_yaw),
+                       WrappedDegrees(plan->command.target_yaw),
+                       WrappedDegrees(plan->command.manage_yaw)),
+            15, y, cv::Scalar(255, 210, 80), 0.43);
+        PutLine(
+            canvas,
+            cv::format("plan-LOS:%+6.2f deg  plate:%d matched:%s legacy:%d",
+                       WrappedDegrees(
+                           plan->command.manage_yaw -
+                           plan->observed_los_yaw),
+                       selection.selected_index,
+                       selection.used_matched_armor ? "YES" : "NO",
+                       selection.legacy_nearest_index),
+            15, y, cv::Scalar(255, 210, 80), 0.43);
+        PutLine(
+            canvas,
+            cv::format("ballistic:%s",
+                       selection.ballistic_solvable ? "SOLVABLE"
+                                                    : "FALLBACK (NO FIRE)"),
+            15, y,
+            selection.ballistic_solvable ? cv::Scalar(80, 220, 80)
+                                         : cv::Scalar(0, 165, 255),
+            0.43);
+        PutLine(
+            canvas,
+            cv::format("model-observation:%.3f m  legacy offset:%.3f m",
+                       plan->model_observation_error_m,
+                       selection.selection_offset_m),
+            15, y, cv::Scalar(255, 210, 80), 0.43);
+    }else{
+        PutLine(
+            canvas,
+            cv::format("PnP rvec   : %7.3f %7.3f %7.3f rad",
+                       debug.rotation_vector.x(), debug.rotation_vector.y(),
+                       debug.rotation_vector.z()),
+            15, y);
+        PutLine(canvas, "Planner: waiting for a tracked model", 15, y,
+                cv::Scalar(150, 150, 150), 0.43);
+        PutLine(canvas, "Planner command is not sent in this bench test", 15, y,
+                cv::Scalar(150, 150, 150), 0.43);
+    }
     PutLine(
         canvas,
         cv::format("PnP tvec   : %7.3f %7.3f %7.3f m",
@@ -382,20 +445,6 @@ cv::Mat BuildDashboard(
                    debug.world_pose.x(), debug.world_pose.y(),
                    debug.world_pose.z()),
         15, y);
-    if(armor.points.size() >= 4){
-        PutLine(
-            canvas,
-            cv::format("corners p0(%.1f,%.1f) p1(%.1f,%.1f)",
-                       armor.points[0].x, armor.points[0].y,
-                       armor.points[1].x, armor.points[1].y),
-            15, y, cv::Scalar(180, 180, 180), 0.42);
-        PutLine(
-            canvas,
-            cv::format("        p2(%.1f,%.1f) p3(%.1f,%.1f)",
-                       armor.points[2].x, armor.points[2].y,
-                       armor.points[3].x, armor.points[3].y),
-            15, y, cv::Scalar(180, 180, 180), 0.42);
-    }
     PutLine(canvas, "overlay: red observed | cyan raw PnP | green selected",
             15, y, cv::Scalar(180, 180, 180), 0.41);
     PutLine(canvas, "Controls: Q/ESC quit | C color | R reset tracker",
@@ -448,6 +497,13 @@ int main(int argc, char **argv)
             0.7, 180,
             std::vector<std::string>{"negative", "outpost", "base"});
         Slover solver;
+        Planner planner;
+        if(options.pnp_band_px > 0.0){
+            solver.SetYawErrorBand(options.pnp_band_px);
+        }
+        if(options.legacy_nearest){
+            planner.SetPreferTrackedArmor(false);
+        }
         tools::Exiter exiter;
 
         std::unique_ptr<Aim> tracker;
@@ -518,8 +574,8 @@ int main(int argc, char **argv)
             solved.reserve(detections.size());
             for(auto armor : detections){
                 PnPDebugInfo debug;
-                solver.Solve(armor, reference_armors, &debug);
-                if(debug.valid){
+                if(solver.Solve(armor, reference_armors, &debug) &&
+                   debug.valid){
                     solved.push_back({armor, std::move(debug)});
                 }
             }
@@ -532,10 +588,14 @@ int main(int argc, char **argv)
                 DrawRiskOverlay(recognized, *risk);
             }
 
+            PlannerSnapshot plan_snapshot;
+            Armors observations_for_plan;
             if(!solved.empty()){
                 if(!tracker){
                     const int init_index = risk_index >= 0 ? risk_index : 0;
                     tracker = std::make_unique<Aim>(
+                        solved[static_cast<size_t>(init_index)].armor);
+                    observations_for_plan.push_back(
                         solved[static_cast<size_t>(init_index)].armor);
                     last_target_time = timestamp;
                     has_last_target_time = true;
@@ -545,49 +605,113 @@ int main(int argc, char **argv)
                         if(entry.armor.number == tracker->aim_id &&
                            entry.armor.gim_pose.norm() < 12.0){
                             tracked_armors.push_back(entry.armor);
+                            if(tracked_armors.size() >= 2) break;
                         }
                     }
                     if(!tracked_armors.empty()){
                         double update_dt = std::max(0.0, target_dt);
                         tracker->Resolve(tracked_armors, update_dt);
+                        observations_for_plan = tracked_armors;
                         last_target_time = timestamp;
                         has_last_target_time = true;
                     }
                 }
             }
 
-            if(risk && (risk->debug.ambiguous ||
-                        risk->debug.continuity_changed_branch)){
+            if(tracker && !observations_for_plan.empty() &&
+               tracker->m_model_observer &&
+               !tracker->m_model_observer->is_lost){
+                auto model = tracker->createModel(tracker->target_state);
+                plan_snapshot.command = planner.TrajectoryPlanning(model);
+                plan_snapshot.selection = planner.GetDebugInfo();
+                const Armors current_model_armors = model->GetArmors(0.0);
+                const int selected = plan_snapshot.selection.selected_index;
+                if(selected >= 0 &&
+                   selected < static_cast<int>(current_model_armors.size())){
+                    const Armor &selected_model = current_model_armors[
+                        static_cast<size_t>(selected)];
+                    const auto observed = std::min_element(
+                        observations_for_plan.begin(),
+                        observations_for_plan.end(),
+                        [&](const Armor &lhs, const Armor &rhs) {
+                            return (lhs.abs_pose - selected_model.abs_pose)
+                                       .squaredNorm() <
+                                   (rhs.abs_pose - selected_model.abs_pose)
+                                       .squaredNorm();
+                        });
+                    plan_snapshot.observed_los_yaw = std::atan2(
+                        observed->abs_pose.y(), observed->abs_pose.x());
+                    plan_snapshot.model_observation_error_m =
+                        (selected_model.abs_pose - observed->abs_pose).norm();
+                    plan_snapshot.valid = true;
+                }
+            }
+
+            const bool important_pnp_event = risk &&
+                (risk->debug.ambiguous ||
+                 risk->debug.continuity_changed_branch);
+            if(plan_snapshot.valid || important_pnp_event){
                 const bool report_now = !has_console_report ||
                     std::chrono::duration<double>(
-                        timestamp - last_console_report).count() >= 0.25;
+                        timestamp - last_console_report).count() >= 0.5;
                 if(report_now){
-                    std::cout << std::fixed << std::setprecision(3)
-                              << (risk->debug.continuity_changed_branch
-                                      ? "[SUPPRESSED] "
-                                      : "[JUMP_RISK] ")
-                              << "frame=" << frame_index
-                              << " id=" << risk->armor.number
-                              << " risk=" << risk->debug.jump_risk
-                              << " raw_yaw="
-                              << WrappedDegrees(risk->debug.raw_absolute_yaw)
-                              << " selected_yaw="
-                              << WrappedDegrees(
-                                     risk->debug.selected_absolute_yaw)
-                              << " alt_dErr="
-                              << risk->debug.alternative_error_delta
-                              << " separation_deg="
-                              << tools::R2D(
-                                     risk->debug.alternative_yaw_separation)
-                              << std::endl;
+                    if(plan_snapshot.valid){
+                        const auto &selection = plan_snapshot.selection;
+                        std::cout << std::fixed << std::setprecision(3)
+                                  << "[PLAN] frame=" << frame_index
+                                  << " los_deg="
+                                  << WrappedDegrees(
+                                         plan_snapshot.observed_los_yaw)
+                                  << " command_deg="
+                                  << WrappedDegrees(
+                                         plan_snapshot.command.manage_yaw)
+                                  << " delta_deg="
+                                  << WrappedDegrees(
+                                         plan_snapshot.command.manage_yaw -
+                                         plan_snapshot.observed_los_yaw)
+                                  << " selected="
+                                  << selection.selected_index
+                                  << " matched="
+                                  << selection.used_matched_armor
+                                  << " legacy="
+                                  << selection.legacy_nearest_index
+                                  << " model_obs_m="
+                                  << plan_snapshot.model_observation_error_m
+                                  << " legacy_offset_m="
+                                  << selection.selection_offset_m
+                                  << std::endl;
+                    }
+                    if(important_pnp_event){
+                        std::cout << std::fixed << std::setprecision(3)
+                                  << (risk->debug.continuity_changed_branch
+                                          ? "[SUPPRESSED] "
+                                          : "[JUMP_RISK] ")
+                                  << "frame=" << frame_index
+                                  << " id=" << risk->armor.number
+                                  << " risk=" << risk->debug.jump_risk
+                                  << " raw_yaw="
+                                  << WrappedDegrees(
+                                         risk->debug.raw_absolute_yaw)
+                                  << " selected_yaw="
+                                  << WrappedDegrees(
+                                         risk->debug.selected_absolute_yaw)
+                                  << " alt_dErr="
+                                  << risk->debug.alternative_error_delta
+                                  << " separation_deg="
+                                  << tools::R2D(
+                                         risk->debug.alternative_yaw_separation)
+                                  << std::endl;
+                    }
                     last_console_report = timestamp;
                     has_console_report = true;
                 }
             }
 
             cv::Mat dashboard = BuildDashboard(
-                raw, recognized, risk, static_cast<int>(detections.size()),
-                options.enemy_color, frame_index, fps);
+                raw, recognized, risk,
+                plan_snapshot.valid ? &plan_snapshot : nullptr,
+                static_cast<int>(detections.size()), options.enemy_color,
+                frame_index, fps);
             cv::imshow("PnP Jump Test", dashboard);
             const int key = cv::waitKey(1) & 0xff;
             if(key == 27 || key == 'q' || key == 'Q') break;

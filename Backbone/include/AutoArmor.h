@@ -10,6 +10,7 @@ class AutoArmor{
 public:
     AutoArmor();
     bool AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg);
+    bool SafetySuppressed() const { return safety_suppressed_; }
 private:
     // 发ID
     int FoundID(string x);
@@ -31,6 +32,9 @@ private:
     std::unique_ptr<ArmorDetector> find_ptr;          // 识别指针（灯条+装甲板+数字分类）
     double m_next_shoot_time;                         // 下一次开火时间
     double show;                                      // 可视化开关
+    bool enable_fire = false;                         // 实验阶段是否允许视觉请求发射
+    bool safety_suppressed_ = false;                  // 硬故障时禁止状态机复用旧指令
+    double max_model_observation_error_m = 0.15;      // 超限时抑制错误模型指令
     int m_aim_id = 0;                                 // 识别的ID
     int last_mode_ = 0;                               // 上一次的模式，用于检测模式切换
 };

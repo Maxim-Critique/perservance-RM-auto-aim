@@ -3,15 +3,35 @@
 
 #include <Eigen/Dense>
 #include <iostream>
+#include <memory>
+#include <vector>
 #include "ArmorPredictor.h"
 #include "trajectory.hpp"
 #include "Base.h"
+
+struct ArmorPlanDebugInfo
+{
+    bool valid = false;
+    bool used_matched_armor = false;
+    bool ballistic_solvable = false;
+    int preferred_index = -1;
+    int selected_index = -1;
+    int legacy_nearest_index = -1;
+    double selected_x = 0.0;
+    double selected_y = 0.0;
+    double selected_z = 0.0;
+    double selected_yaw = 0.0;
+    double legacy_nearest_yaw = 0.0;
+    double selection_offset_m = 0.0;
+};
 
 class Planner
 {
 public:
     Planner();
     Gimbal_Angle TrajectoryPlanning(std::shared_ptr<KinematicModel> model);
+    const ArmorPlanDebugInfo &GetDebugInfo() const { return debug_info; }
+    void SetPreferTrackedArmor(bool enabled) { prefer_tracked_armor = enabled; }
 private:
 
     void GetTurn();
@@ -33,6 +53,9 @@ private:
     bool CheckAccelConstraint(const Eigen::VectorXd& poly, double t0, double t1);
     // 工具函数获取飞行时间和pitch
     tools::Trajectory GetTrajectory(double time);
+    Armor SelectArmor(
+        double time, int *selected_index = nullptr,
+        int *nearest_index = nullptr, bool *used_preferred = nullptr);
     // 工具函数获取极值点
     void FindExtremumPoints();
     double hit_time;                          // 集中时间（飞行+预测）
@@ -42,6 +65,8 @@ private:
     int right_extremum;                       // 右边极值点
     std::shared_ptr<KinematicModel> m_status; // 系统预测
     std::vector<Path_Point> path;             // 轨迹序列
+    bool prefer_tracked_armor = true;
+    ArmorPlanDebugInfo debug_info;
 
 };
 #endif

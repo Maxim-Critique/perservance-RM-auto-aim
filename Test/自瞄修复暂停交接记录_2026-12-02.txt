@@ -1,0 +1,98 @@
+自瞄修复暂停交接记录（2026-12-02）
+
+一、当前状态
+
+1. 项目目录：D:/robot/main_work/sentry_04fcc30
+2. 当前分支：sentry-pnp-jump-test-upload
+3. 当前改动已保存为本地分支提交，但尚未上传；不要用 git reset、checkout 或 clean 丢弃它们。
+4. 电控合作人已完成“进入自瞄时禁止底盘旋转”的修改。本项目不再修改电控代码，后续联调以底盘 yaw 指令已被置零为前提。
+5. Windows 当前环境缺少项目所需的 Linux/MVS/ROS 编译环境，因此目前只完成了静态检查，尚未宣称编译或实机验证通过。
+6. git diff --check 已通过；仅有 pnp_jump_test.cpp 的 LF/CRLF 提示，不是代码错误。
+
+7. 视觉侧新增 Transmit.enable_fire 安全开关，默认 false；首次 action 联调只跟踪、不请求发射。
+
+二、已经完成但尚待编译/实测的视觉修改
+
+1. ArmorTarget / ArmorEKF
+   - 修复检测装甲序号与预测模型装甲序号丢失的问题。
+   - EKF 更新现在使用“检测序号 -> 模型序号”的映射，不再错误地固定读取 armors[0]/armors[1]。
+   - 修复匹配评分中未初始化的第三列。
+   - 每帧重新初始化匹配器的 min/tmp，避免上一帧残留。
+   - NIS 使用先验协方差，并按 4/8 维残差使用 95% 卡方阈值。
+
+2. ArmorPlanner / ArmorPredictor
+   - 模型携带当前真实观测所匹配的装甲板序号。
+   - 规划器可优先选择真实观测对应装甲板，避免旧逻辑自动选到另一块合成装甲板造成约 0.25~0.50 m 的空间偏移。
+   - 保留 legacy-nearest 开关用于 A/B 实验。
+   - yaw 路径跨越正负 pi 时做连续展开。
+   - 输出选板、旧选板及二者空间偏移的调试信息。
+
+3. ArmorSolver / text.yaml
+   - PnP 连续性候选带改为 YAML 可配置：PnP.yaw_error_band_px，当前默认 0.3 px。
+   - 测试程序可用 --pnp-band 临时覆盖，不必重新编译。
+
+4. AutoArmor
+   - 使用正确的 chrono 秒数计算帧间隔。
+   - 新建跟踪器时将首帧 dt 置零。
+   - 恢复 m_aim_id 更新。
+   - 单帧最多向当前 EKF 送两块装甲板，避免未实现的三观测更新路径。
+   - 实时画面增加规划选板和发送角度诊断。
+
+5. SerialPort
+   - 修复大端 int32 解码时的有符号移位风险。
+   - 姿态反馈按图像时间戳插值；yaw/roll 使用环形角度插值。
+   - 已根据电控源码确认 yaw 反馈是“度×1000”，视觉端现有额外 ×10 换算正确，未修改协议比例。
+
+6. Test/src/pnp_jump_test.cpp
+   - 仍为只读相机测试，不发送云台控制。
+   - 增加真实 Planner 链路、LOS/target/manage、选板序号、模型-观测误差和 legacy 偏移显示。
+   - 新增 --pnp-band PX 和 --legacy-nearest。
+
+7. 实验说明
+   - Test/全自动自瞄实验步骤.txt 已记录编译、相机测试、阈值矩阵、A/B 对照及全程序启动命令。
+
+三、暂停时尚未完成的关键检查
+
+1. 继续逐文件检查编译一致性，重点是：
+   - Armor/src/ArmorTarget.cpp
+   - Armor/src/ArmorEKF.cpp
+   - Armor/src/ArmorPlanner.cpp
+   - Test/src/pnp_jump_test.cpp
+2. 再判断“始终追踪同一物理装甲板”在高速旋转目标上是否应只作为稳态诊断，还是作为正式规划策略；静止/低速测试可以先用当前实现。
+3. 检查 Planner 输出的 target_yaw/manage_yaw 与观测 LOS 的差值是否只来自正常提前量；在 1 m 静态目标上不应仍有数十度偏差。
+4. 在 Ubuntu + MVS + ROS2 环境编译 pnp_jump_test 和 action。
+5. 实机先运行不发控制的 pnp_jump_test，再在禁用发射机构的情况下运行 action。
+6. 若仍有约 30 cm 稳态偏差，用新增指标区分：
+   - model-observation 很大：匹配/EKF/模型问题。
+   - model-observation 很小但 plan-LOS 很大：规划选板/提前量问题。
+   - 两者都小但实际云台偏：相机外参、角度符号、安装偏差或电控执行问题。
+
+四、恢复工作时先执行
+
+cd D:/robot/main_work/sentry_04fcc30
+
+git -c safe.directory=D:/robot/main_work/sentry_04fcc30 status --short
+
+git -c safe.directory=D:/robot/main_work/sentry_04fcc30 diff --check
+
+然后从“三、暂停时尚未完成的关键检查”第 1 项继续。不要重新下载仓库，也不要覆盖当前工作区。
+
+五、2026-12-03恢复后新增进展
+
+1. 已完成串口流式拆包：允许半帧、多帧和错位帧头；反馈日志降为debug，避免高频I/O拖慢主循环。
+2. Data_Save和Armor所有关键数值已安全初始化；solvePnP返回失败、点数不对或姿态非有限时直接丢弃。
+3. 修复主程序曝光模式：首次以装甲曝光启动，last_mode不再使用bool，避免哨兵模式每帧重复设置曝光。
+4. 模型-观测安全门现会通知状态机硬抑制，旧的500 ms HoldMain不会覆盖安全清零。
+5. 弹道无解标记会贯穿规划调试信息，并禁止发射请求。
+6. 测试面板在两块装甲同时出现时，使用与选中模型板最近的真实观测计算model-observation，避免假报警。
+7. 当前仍未在Ubuntu依赖环境编译；Windows侧git diff --check通过，仅保留换行提示。
+
+六、2026-12-03继续检查新增进展
+
+1. 目标保持状态现在只复用瞄准角，缓存中的开火位强制清零，避免目标丢失后重复上一帧发射请求。
+2. EKF一旦判定跟踪失效，当帧立即走硬抑制，不再把失效状态交给规划器发送。
+3. 规划器拒绝非有限模型状态时，主程序捕获异常、清零控制并继续运行，不因单帧异常退出。
+4. 弹道备用视线角现在明确保持unsolvable标志，不能被误当作可发射解。
+5. Aim空输入、装甲显示角点数量及Gimbal_Angle默认值已增加防御性检查或初始化。
+6. 已保存为本地提交、尚未上传，仍需在Ubuntu环境编译pnp_jump_test和action。
+7. 已合并虚拟机提交7ff7065中的CMake兼容修复：移除源码未使用且虚拟机缺少pkg-config文件的OpenVINO强制依赖。

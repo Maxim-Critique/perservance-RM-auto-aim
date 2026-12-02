@@ -1,0 +1,132 @@
+全自动自瞄修复验证步骤
+
+一、当前代码解决的问题
+
+1. PnP yaw候选使用上一帧连续性选择，阈值按四角点平均像素误差计算。
+2. 阈值可在text.yaml的PnP.yaw_error_band_px修改，也可由测试程序的--pnp-band临时覆盖。
+3. EKF使用“检测索引 -> 模型装甲板索引”的完整匹配，不再把任意检测误当作armors[0]/armors[1]。
+4. 规划器优先瞄准有真实观测支持的模型装甲板，不再默认选择距离原点最近的虚拟装甲板。
+5. 新建跟踪器时不再把目标丢失间隔当作第一帧预测步长。
+6. NIS使用更新前协方差和对应自由度的卡方阈值，避免跟踪器被0.511的过严阈值频繁重置。
+7. 电控侧底盘锁止由电控合作人完成，本仓库没有修改电控代码。
+8. solvePnP失败或输出非有限数时直接丢弃该检测，不再把未初始化姿态送入EKF。
+9. 模型板与当前实测板距离超过0.15 m时，视觉硬抑制控制命令；状态机不会再复用上一帧旧命令。
+10. 弹道方程无解时只显示有限的视线角备用值，标记FALLBACK并禁止请求发射。
+11. 串口反馈按21字节流式拆包，能够处理一次read不足一帧、一次多帧和帧头错位。
+12. 跟踪器判定失效或规划状态出现非有限值时，当帧立即清零视觉控制命令。
+13. 目标短暂丢失时可以保持上一帧瞄准角，但保持缓存中的开火位始终强制为0。
+
+二、编译测试程序
+
+以下命令每行单独执行，不要把多行粘成一行。
+
+cd ~/auto-aim
+
+source /opt/ros/humble/setup.bash
+
+cmake -S . -B build
+
+cmake --build build --target pnp_jump_test -j2
+
+Safety: text.yaml has Transmit.enable_fire=false by default. The first action test tracks with the gimbal but does not request firing. Change it to true only after unloaded aim validation and when the test site is ready.
+
+安全开关默认关闭发射请求。首次action实验不要修改Transmit.enable_fire。
+
+三、无串口、无电机安全测试
+
+测试程序只打开海康相机并计算检测、PnP、EKF和规划结果，不向电控发送指令。
+
+mkdir -p logs
+
+./build/pnp_jump_test --color blue --yaw 0 --pitch 0 --roll 0 --pnp-band 0.3 | tee logs/pnp_band_03.txt
+
+旧规划逻辑A/B对照命令：
+
+./build/pnp_jump_test --color blue --yaw 0 --pitch 0 --roll 0 --pnp-band 0.3 --legacy-nearest | tee logs/pnp_legacy_03.txt
+
+窗口字段解释：
+
+LOS yaw：实测装甲板位置直接算出的视线角。
+
+target：规划器在弹丸命中时刻瞄准的目标角。
+
+manage：最终准备发送给云台的平滑后角度。
+
+plan-LOS：最终角度与当前实测视线角之差。静止目标1 m测试时通常应接近补偿量，不应长期达到十几度。
+
+plate：当前规划器选择的模型装甲板索引。
+
+matched:YES：本帧使用了真实检测匹配到的装甲板。
+
+legacy：旧逻辑会选择的最近虚拟装甲板索引。
+
+model-observation：当前时刻选中模型装甲板与实测装甲板的三维距离。静止目标稳定后建议小于0.05 m。
+
+ballistic：SOLVABLE表示弹道方程有解；FALLBACK (NO FIRE)表示仅为安全显示值，不能用于发射。
+
+legacy offset：新旧选板结果的空间距离。若约0.25 m至0.50 m且索引不同，说明旧逻辑确实会产生大稳态偏移。
+
+四、阈值实验矩阵
+
+装机板分别放在约0度、右20度、右45度、左20度、左45度。
+
+每个角度分别测1 m、2 m；每组保持20秒，并保存终端日志。
+
+依次测试0.1、0.2、0.3、0.4、0.5 px。
+
+示例命令：
+
+./build/pnp_jump_test --color blue --pnp-band 0.1 | tee logs/pnp_band_01.txt
+
+./build/pnp_jump_test --color blue --pnp-band 0.2 | tee logs/pnp_band_02.txt
+
+./build/pnp_jump_test --color blue --pnp-band 0.3 | tee logs/pnp_band_03.txt
+
+./build/pnp_jump_test --color blue --pnp-band 0.4 | tee logs/pnp_band_04.txt
+
+./build/pnp_jump_test --color blue --pnp-band 0.5 | tee logs/pnp_band_05.txt
+
+不能只看曲线是否移动。曲线会随角点噪声正常变化；合适阈值应同时满足：
+
+1. 绿色selected yaw连续，没有在两个相隔很远的极小值之间来回切换。
+2. SUPPRESSED事件能阻止错误分支切换，但不会长时间锁在明显错误的姿态。
+3. model-observation稳定且较小。
+4. plan-LOS没有十几度级稳态偏差。
+5. 不同距离和角度下均成立，而不是只在正对装甲板时成立。
+
+五、正式全自动程序测试
+
+首次测试先断开摩擦轮或在电控侧禁止发射，只验证云台跟随；确认方向正确后再恢复发射。
+
+cmake --build build --target action -j2
+
+./build/action
+
+正式画面会显示：PLAN matched、当前plate、legacy索引、legacy offset、camera/target/manage角度。
+
+首次action实验前确认：装弹机构断开或无弹、摩擦轮关闭、底盘架空或处于安全测试区、周围无人；text.yaml中的Transmit.enable_fire保持false。
+
+静止装机板检查顺序：
+
+1. 底盘保持不转，只有云台动作。
+2. camera角度随实际云台方向变化，target/manage向装甲板收敛。
+3. PLAN matched应为YES。
+4. 装甲板移到画面中心后，target与camera差值应接近补偿量，而不是十几度。
+5. 若仍有约30 cm稳态偏差，先截取包含camera/target/manage和PLAN行的画面，再检查相机外参、云台零点和机械轴线；不要继续靠增大compensate_yaw掩盖问题。
+6. 若出现COMMAND SUPPRESSED，确认串口输出found为0；此时云台不应继续执行上一帧目标。
+7. model-observation大于0.15 m：优先检查检测匹配、EKF和模型索引，不调补偿角。
+8. model-observation小于0.05 m但plan-LOS在静止1 m目标上长期大于约2度：优先检查规划/预测，不调外参。
+9. model-observation与plan-LOS都小、但实物仍偏：再检查相机内外参、云台反馈零点/符号和机械同轴度。
+
+首次实验合格条件：
+
+1. 静止1 m、2 m目标在正对、左右20度和左右45度下，selected yaw不发生大分支跳变。
+2. 静止目标model-observation稳定后通常小于0.05 m，且不持续触发0.15 m安全门。
+3. 静止目标plan-LOS不出现十几度级稳态差；manage随目标平滑变化。
+4. 主相机暂时丢失目标时可短暂保持；一旦显示COMMAND SUPPRESSED，旧目标必须立即清零。
+5. 底盘保持不转，只有云台跟随；视觉发射请求始终为DISABLED。
+6. 即使后续启用发射，目标丢失后的500 ms保持阶段也不得继续请求发射。
+
+六、当前不能在Windows源码目录完成的验证
+
+Windows环境没有本项目的ROS、MVS和CMake编译链。必须在装有依赖的Ubuntu环境完成编译和海康相机实测。

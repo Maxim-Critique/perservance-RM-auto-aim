@@ -3,8 +3,11 @@
 #include <errno.h>
 #include <termios.h>
 #include <cstdlib>
+#include <cstdint>
+#include <vector>
 #include "SerialPort.h"
 #include "math_tools.hpp"
+#include <algorithm>
 #include <poll.h>
 namespace io
 {
@@ -87,13 +90,17 @@ void SerialPort::read_data()
 { 
     serial_thread_=std::thread{[this] {
         tools::logger()->info("serial thread started.");
+        constexpr size_t FEEDBACK_FRAME_SIZE = 21;
+        std::vector<unsigned char> stream_buffer;
+        stream_buffer.reserve(FEEDBACK_FRAME_SIZE * 4);
+        int error_count = 0;
         while(!serial_quit){     
             // 使用poll非阻塞检查
             struct pollfd fds[1];
             fds[0].fd = fd;
             fds[0].events = POLLIN;
             
-            if (poll(fds, 1, 0) <= 0) {
+            if (poll(fds, 1, 1) <= 0) {
                 if (std::chrono::steady_clock::now() - last_receive_time_ > std::chrono::seconds(5)) {
                     tools::logger()->error("Serial timeout: no data received for 5 seconds, exiting.");
                     std::exit(1);
@@ -101,29 +108,67 @@ void SerialPort::read_data()
                 continue;
             }
             
-            // 大缓冲区
-            unsigned char read_buffer[21];
-            long bytes_read = ::read(fd, read_buffer, sizeof(read_buffer));
+            unsigned char chunk[FEEDBACK_FRAME_SIZE * 4];
+            const long bytes_read = ::read(fd, chunk, sizeof(chunk));
             
             if (bytes_read <= 0) {
-                static int error_count = 0;
                 if (++error_count > 5) {
                     restart_serial();
+                    stream_buffer.clear();
                     error_count = 0;
                 }
                 continue;
             }
+            error_count = 0;
+            stream_buffer.insert(
+                stream_buffer.end(), chunk, chunk + bytes_read);
 
-            if (read_buffer[0] == 0xAA && read_buffer[1] == 0xBB) 
-            {
+            while(true){
+                size_t header = 0;
+                while(header + 1 < stream_buffer.size() &&
+                      !(stream_buffer[header] == 0xAA &&
+                        stream_buffer[header + 1] == 0xBB)){
+                    ++header;
+                }
+
+                if(header + 1 >= stream_buffer.size()){
+                    // A trailing 0xAA may be the first byte of the next frame.
+                    const bool keep_prefix = !stream_buffer.empty() &&
+                        stream_buffer.back() == 0xAA;
+                    stream_buffer.clear();
+                    if(keep_prefix) stream_buffer.push_back(0xAA);
+                    break;
+                }
+                if(header > 0){
+                    stream_buffer.erase(
+                        stream_buffer.begin(),
+                        stream_buffer.begin() + static_cast<
+                            std::vector<unsigned char>::difference_type>(
+                                header));
+                }
+                if(stream_buffer.size() < FEEDBACK_FRAME_SIZE) break;
+
+                // The feedback packet has no footer or CRC.  These fields are
+                // the only stable framing checks available in the protocol.
+                if(stream_buffer[2] != 0 || stream_buffer[17] > 3){
+                    stream_buffer.erase(stream_buffer.begin());
+                    continue;
+                }
+
+                const unsigned char *read_buffer = stream_buffer.data();
                 Data_Save ds;
                 ds.timestamp = std::chrono::steady_clock::now();
-                int32_t yaw_ = (read_buffer[3] << 24) | (read_buffer[4] << 16) | 
-                            (read_buffer[5] << 8) | read_buffer[6];
-                int32_t pit_ = (read_buffer[7] << 24) | (read_buffer[8] << 16) | 
-                            (read_buffer[9] << 8) | read_buffer[10];
-                int32_t roll_ = (read_buffer[11] << 24) | (read_buffer[12] << 16) | 
-                            (read_buffer[13] << 8) | read_buffer[14];
+                const auto decode_i32 = [&](size_t offset) {
+                    const uint32_t value =
+                        (static_cast<uint32_t>(read_buffer[offset]) << 24) |
+                        (static_cast<uint32_t>(read_buffer[offset + 1]) << 16) |
+                        (static_cast<uint32_t>(read_buffer[offset + 2]) << 8) |
+                        static_cast<uint32_t>(read_buffer[offset + 3]);
+                    return static_cast<int32_t>(value);
+                };
+                const int32_t yaw_ = decode_i32(3);
+                const int32_t pit_ = decode_i32(7);
+                const int32_t roll_ = decode_i32(11);
                 
                 // 使用预计算的缩放因子
                 static constexpr double SCALE = PI / 180.0 / 10000.0;
@@ -136,10 +181,13 @@ void SerialPort::read_data()
                 double refree_data = read_buffer[18];
                 double pitch4310 = read_buffer[19];
                 double dt7 = read_buffer[20];
-                tools::logger()->info("Received data: yaw {:.4f}, pitch {:.4f}, roll {:.4f}, color {}, go_back {}, armor_or_buff {}, refree_data {}, pitch4310 {}, dt7 {}",
+                tools::logger()->debug("Received data: yaw {:.4f}, pitch {:.4f}, roll {:.4f}, color {}, go_back {}, armor_or_buff {}, refree_data {}, pitch4310 {}, dt7 {}",
                     ds.camera_yaw_angle, ds.camera_pitch_angle, ds.camera_roll_angle, static_cast<int>(ds.color), static_cast<int>(ds.go_back), static_cast<int>(ds.armor_or_buff), refree_data, pitch4310,dt7);
                 queue_.push(ds);
                 last_receive_time_ = std::chrono::steady_clock::now();
+                stream_buffer.erase(
+                    stream_buffer.begin(),
+                    stream_buffer.begin() + FEEDBACK_FRAME_SIZE);
             }
             
         }
@@ -147,20 +195,40 @@ void SerialPort::read_data()
 }
 
 void SerialPort::Query(Data_Save &ds,const time_point &t){
-    if (data_behind_.timestamp < t) data_ahead_ = data_behind_;
-    while (true) {
-        // if (queue_.empty())tools::logger()->warn("[SerialPort] WARNING: Queue is empty!");
+    if(!has_valid_sample_){
         queue_.pop(data_behind_);
-        if (data_behind_.timestamp > t) break;
         data_ahead_ = data_behind_;
+        has_valid_sample_ = true;
+    }
+    while(data_behind_.timestamp <= t){
+        data_ahead_ = data_behind_;
+        queue_.pop(data_behind_);
     }
     ds.timestamp = t;
     ds.color = data_behind_.color;
     ds.go_back = data_behind_.go_back;
     ds.armor_or_buff = data_behind_.armor_or_buff;
-    ds.camera_yaw_angle = (data_behind_.camera_yaw_angle+data_ahead_.camera_yaw_angle)/2;
-    ds.camera_pitch_angle = (data_behind_.camera_pitch_angle+data_ahead_.camera_pitch_angle)/2;
-    ds.camera_roll_angle = (data_behind_.camera_roll_angle+data_ahead_.camera_roll_angle)/2;
+    const double sample_span = std::chrono::duration<double>(
+        data_behind_.timestamp - data_ahead_.timestamp).count();
+    double alpha = 0.5;
+    if(sample_span > 1e-9){
+        alpha = std::clamp(
+            std::chrono::duration<double>(
+                t - data_ahead_.timestamp).count() / sample_span,
+            0.0, 1.0);
+    }
+    const auto interpolate_angle = [&](double earlier, double later) {
+        return _std_radian(
+            earlier + alpha * _std_radian(later - earlier));
+    };
+    ds.camera_yaw_angle = interpolate_angle(
+        data_ahead_.camera_yaw_angle, data_behind_.camera_yaw_angle);
+    ds.camera_pitch_angle =
+        data_ahead_.camera_pitch_angle +
+        alpha * (data_behind_.camera_pitch_angle -
+                 data_ahead_.camera_pitch_angle);
+    ds.camera_roll_angle = interpolate_angle(
+        data_ahead_.camera_roll_angle, data_behind_.camera_roll_angle);
 }
 
 void SerialPort::SendData(const struct Data_Get &data)
@@ -196,7 +264,7 @@ void Data_Get::Vision2Control(int32_t x, int32_t y, uint8_t id, uint8_t found, u
     raw_data[17] = id;
     raw_data[18] = found;
     raw_data[19] = fire;
-    if(found!=0)tools::logger()->info("Send yaw {:3f} pitch {} found {} fire {}", x*1e-4, y*1e-4,static_cast<int>(found),static_cast<int>(fire));
+    if(found!=0)tools::logger()->debug("Send yaw {:3f} pitch {} found {} fire {}", x*1e-4, y*1e-4,static_cast<int>(found),static_cast<int>(fire));
 }
 
 void Data_Get::Nav2Control(int16_t x, int16_t y){
