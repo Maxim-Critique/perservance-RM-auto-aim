@@ -17,6 +17,13 @@ PnP:
   # Mean reprojection error per corner. Tune without recompiling.
   yaw_error_band_px: 0.3
 
+Track:
+  # While a target is locked, run the expensive full detector at most every
+  # 200 ms.  Intermediate camera frames use EKF prediction.
+  redetect_period_s: 0.20
+  # If no real observation is reacquired within this time, suppress output.
+  max_prediction_hold_s: 0.50
+
 Planer:
   max_yaw_acc: 100
   # Suppress a control target if the selected model plate no longer agrees

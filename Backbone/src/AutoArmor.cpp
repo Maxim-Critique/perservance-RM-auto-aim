@@ -12,28 +12,100 @@ AutoArmor::AutoArmor(){
     planner_ptr = std::make_unique<Planner>();
     solve_ptr = std::make_unique<Slover>();
     last_time = std::chrono::steady_clock::now()-std::chrono::seconds(4);
+    last_detection_attempt_time_ = last_time;
     time_interval = 4.0; 
 }
 bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     safety_suppressed_ = false;
+    last_detection_ran_ = false;
+    last_prediction_only_ = false;
+    last_prediction_age_s_ = 0.0;
+    last_stage_profile_ = StageProfile{};
     dg.Vision2Control();
-    if(ds.armor_or_buff != last_mode_){
+    const bool mode_changed = ds.armor_or_buff != last_mode_;
+    if(mode_changed){
         if(ds.armor_or_buff == 3) find_ptr = std::make_unique<ArmorDetector>(
             "../model/outpost.onnx", "../model/label.txt", 0.7, 100,
             std::vector<std::string>{"negative","base"});
         else find_ptr = std::make_unique<ArmorDetector>(
             "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
             std::vector<std::string>{"negative","outpost","base"});
+        // A mode switch changes the detector/model semantics.  Never carry an
+        // armor EKF into the new mode, and force a fresh full detection.
+        aim_ptr.reset();
+        has_detection_attempt_ = false;
+        prediction_blocked_ = false;
         last_mode_ = ds.armor_or_buff;
     }
 
-    
-    auto armors = find_ptr->Detect(img, ds.color);
-    if(armors.empty())return false;
-    auto armors_ = ChooseProcess(armors,ds);
-    if(armors_.empty())return false;
-    if(show)ShowArmors(armors_,img);
-    auto model = aim_ptr->Estimate(armors_, time_interval, show != 0.0);
+    const bool locked = aim_ptr && aim_ptr->m_model_observer &&
+        !aim_ptr->m_model_observer->is_lost;
+    const double since_detection_attempt = has_detection_attempt_
+        ? std::chrono::duration<double>(
+            ds.timestamp - last_detection_attempt_time_).count()
+        : std::numeric_limits<double>::infinity();
+    const bool detection_due = !locked || !has_detection_attempt_ ||
+        mode_changed || since_detection_attempt >= redetect_period_s_;
+
+    Armors armors_;
+    std::shared_ptr<KinematicModel> model;
+    bool prediction_only = false;
+    if(detection_due){
+        last_detection_ran_ = true;
+        last_detection_attempt_time_ = ds.timestamp;
+        has_detection_attempt_ = true;
+
+        const auto detector_begin = std::chrono::steady_clock::now();
+        auto armors = find_ptr->Detect(img, ds.color);
+        const auto detector_end = std::chrono::steady_clock::now();
+        const auto detector_profile = find_ptr->GetLastProfile();
+        last_stage_profile_.detector_total_ms =
+            std::chrono::duration<double, std::milli>(
+                detector_end - detector_begin).count();
+        last_stage_profile_.find_light_ms = detector_profile.find_light_ms;
+        last_stage_profile_.find_armor_ms = detector_profile.find_armor_ms;
+        last_stage_profile_.extract_numbers_ms =
+            detector_profile.extract_numbers_ms;
+        last_stage_profile_.classify_ms = detector_profile.classify_ms;
+        last_stage_profile_.detector_visualize_ms =
+            detector_profile.visualize_ms;
+        if(!armors.empty()){
+            const auto solve_begin = std::chrono::steady_clock::now();
+            armors_ = ChooseProcess(armors,ds);
+            last_stage_profile_.solve_pnp_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - solve_begin).count();
+            if(!armors_.empty()){
+                if(show)ShowArmors(armors_,img);
+                const auto ekf_begin = std::chrono::steady_clock::now();
+                model = aim_ptr->Estimate(armors_, time_interval, show != 0.0);
+                last_stage_profile_.ekf_ms =
+                    std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - ekf_begin).count();
+            }
+        }
+    }
+
+    // Between full detections, continue the already locked EKF state instead
+    // of repeating light-bar/number/DNN/PnP work on every camera frame.
+    if(!model && !prediction_blocked_ && aim_ptr && aim_ptr->m_model_observer &&
+       !aim_ptr->m_model_observer->is_lost){
+        const double prediction_age = std::max(0.0,
+            std::chrono::duration<double>(ds.timestamp - last_time).count());
+        last_prediction_age_s_ = prediction_age;
+        if(prediction_age <= max_prediction_hold_s_){
+            time_interval = prediction_age;
+            const auto ekf_begin = std::chrono::steady_clock::now();
+            model = aim_ptr->Predict(prediction_age);
+            last_stage_profile_.ekf_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ekf_begin).count();
+            prediction_only = static_cast<bool>(model);
+            last_prediction_only_ = prediction_only;
+        }
+    }
+
+    if(!model)return false;
     if(!aim_ptr->m_model_observer ||
        aim_ptr->m_model_observer->is_lost){
         safety_suppressed_ = true;
@@ -46,10 +118,24 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         return false;
     }
 
+    if(show && prediction_only){
+        cv::putText(
+            img,
+            cv::format("TRACK PREDICT age:%.0fms / %.0fms",
+                       last_prediction_age_s_ * 1000.0,
+                       max_prediction_hold_s_ * 1000.0),
+            cv::Point(20, 95), cv::FONT_HERSHEY_SIMPLEX, 0.60,
+            cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+    }
+
     Gimbal_Angle gimbal_angle{};
+    const auto planner_begin = std::chrono::steady_clock::now();
     try{
         gimbal_angle = planner_ptr->TrajectoryPlanning(model);
     }catch(const std::exception &error){
+        last_stage_profile_.planner_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - planner_begin).count();
         safety_suppressed_ = true;
         tools::logger()->error(
             "Suppress aim command: planner rejected state: {}",
@@ -62,6 +148,9 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         }
         return false;
     }
+    last_stage_profile_.planner_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - planner_begin).count();
     const auto &plan = planner_ptr->GetDebugInfo();
     bool has_observation_debug = false;
     double observed_yaw = 0.0;
@@ -88,8 +177,15 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             has_observation_debug = std::isfinite(model_observation_error);
         }
     }
-    const bool model_consistent = has_observation_debug &&
-        model_observation_error <= max_model_observation_error_m;
+    const bool model_consistent = prediction_only
+        ? plan.valid && plan.selected_index >= 0 &&
+          std::isfinite(last_prediction_age_s_) &&
+          last_prediction_age_s_ <= max_prediction_hold_s_
+        : has_observation_debug &&
+          model_observation_error <= max_model_observation_error_m;
+    if(!prediction_only){
+        prediction_blocked_ = !model_consistent;
+    }
     if(show){
         if(plan.valid){
             cv::putText(
@@ -268,6 +364,25 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
            max_model_observation_error_m <= 0.0){
             throw std::runtime_error(
                 "Planer.max_model_observation_error_m must be positive");
+        }
+        const YAML::Node track_node = config["Track"];
+        const YAML::Node redetect_period_node =
+            track_node ? track_node["redetect_period_s"] : YAML::Node{};
+        redetect_period_s_ = redetect_period_node
+            ? redetect_period_node.as<double>() : 0.20;
+        const YAML::Node prediction_hold_node =
+            track_node ? track_node["max_prediction_hold_s"] : YAML::Node{};
+        max_prediction_hold_s_ = prediction_hold_node
+            ? prediction_hold_node.as<double>() : 0.50;
+        if(!std::isfinite(redetect_period_s_) ||
+           redetect_period_s_ < 0.05){
+            throw std::runtime_error(
+                "Track.redetect_period_s must be finite and >= 0.05");
+        }
+        if(!std::isfinite(max_prediction_hold_s_) ||
+           max_prediction_hold_s_ < redetect_period_s_){
+            throw std::runtime_error(
+                "Track.max_prediction_hold_s must be finite and >= redetect_period_s");
         }
         show = config["Camera"]["show"].as<int>();
     } catch (const YAML::Exception& e) {

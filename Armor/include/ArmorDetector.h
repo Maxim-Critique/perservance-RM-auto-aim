@@ -6,9 +6,21 @@
 #include <yaml-cpp/yaml.h>
 #include <fstream>
 #include <mutex>
+#include <cstddef>
 
 class ArmorDetector {
 public:
+    struct Profile {
+        double find_light_ms = 0.0;
+        double find_armor_ms = 0.0;
+        double extract_numbers_ms = 0.0;
+        double classify_ms = 0.0;
+        double visualize_ms = 0.0;
+        double total_ms = 0.0;
+        std::size_t light_count = 0;
+        std::size_t armor_count = 0;
+    };
+
     ArmorDetector(
         const std::string &model_path, const std::string &label_path,
         const double classify_threshold, const int binary_threshold = 180,
@@ -16,6 +28,7 @@ public:
 
     // 一体化主接口：灯条检测 → 装甲板匹配 → 数字分类 → 可视化
     Armors Detect(Mat &img, int enemy_color);
+    Profile GetLastProfile() const { return last_profile_; }
 
 private:
     // 找灯条
@@ -39,6 +52,7 @@ private:
     std::vector<std::string> ignore_classes_;
     double classify_threshold_;
     std::mutex mutex_;
+    Profile last_profile_;
 };
 
 #endif

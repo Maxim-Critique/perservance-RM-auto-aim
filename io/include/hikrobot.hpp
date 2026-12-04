@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <thread>
@@ -15,10 +16,18 @@ namespace io
 class HikRobot 
 {
 public:
+  struct CameraStats
+  {
+    std::uint64_t captured_frames = 0;
+    std::uint64_t overwritten_frames = 0;
+    std::uint64_t queried_frames = 0;
+  };
+
   HikRobot(double exposure_us, double gain, const std::string & vid_pid);
   ~HikRobot();
   void Query(cv::Mat& img,time_point& timestamp);
   void SetExposure(double exposure_us);
+  CameraStats GetStats() const noexcept;
 
 private:
   struct CameraData
@@ -37,7 +46,11 @@ private:
   std::thread capture_thread_;                       // 图像采集线程
   std::atomic<bool> capturing_;                      // 相机是否正在正常进行图像采集
   std::atomic<bool> capture_quit_;                   // 相机推出采集
-  tools::ThreadSafeQueue<CameraData> queue_;         // 线程通讯队列
+  tools::ThreadSafeQueue<CameraData, true> queue_;
+
+  std::atomic<std::uint64_t> captured_frames_{0};
+  std::atomic<std::uint64_t> overwritten_frames_{0};
+  std::atomic<std::uint64_t> queried_frames_{0};
 
   int vid_, pid_;
 

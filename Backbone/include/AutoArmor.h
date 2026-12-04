@@ -8,9 +8,25 @@
 
 class AutoArmor{
 public:
+    struct StageProfile {
+        double detector_total_ms = 0.0;
+        double find_light_ms = 0.0;
+        double find_armor_ms = 0.0;
+        double extract_numbers_ms = 0.0;
+        double classify_ms = 0.0;
+        double detector_visualize_ms = 0.0;
+        double solve_pnp_ms = 0.0;
+        double ekf_ms = 0.0;
+        double planner_ms = 0.0;
+    };
+
     AutoArmor();
     bool AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg);
     bool SafetySuppressed() const { return safety_suppressed_; }
+    bool LastDetectionRan() const { return last_detection_ran_; }
+    bool LastPredictionOnly() const { return last_prediction_only_; }
+    double LastPredictionAgeSeconds() const { return last_prediction_age_s_; }
+    StageProfile LastStageProfile() const { return last_stage_profile_; }
 private:
     // 发ID
     int FoundID(string x);
@@ -37,4 +53,13 @@ private:
     double max_model_observation_error_m = 0.15;      // 超限时抑制错误模型指令
     int m_aim_id = 0;                                 // 识别的ID
     int last_mode_ = 0;                               // 上一次的模式，用于检测模式切换
+    double redetect_period_s_ = 0.20;
+    double max_prediction_hold_s_ = 0.50;
+    time_point last_detection_attempt_time_{};
+    bool has_detection_attempt_ = false;
+    bool last_detection_ran_ = false;
+    bool last_prediction_only_ = false;
+    double last_prediction_age_s_ = 0.0;
+    bool prediction_blocked_ = false;
+    StageProfile last_stage_profile_;
 };

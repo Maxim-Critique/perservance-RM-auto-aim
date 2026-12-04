@@ -1,6 +1,7 @@
 #include "ArmorTarget.h"
 #include "logger.hpp"
 #include "math_tools.hpp"
+#include <algorithm>
 #include <limits>
 
 
@@ -93,6 +94,21 @@ std::shared_ptr<KinematicModel> Aim::Estimate(
     const Armors &armors, double &time, bool visualize){
     Resolve(armors, time);
     if(visualize) visualizeState(armors, time);
+    return createModel(target_state);
+}
+
+std::shared_ptr<KinematicModel> Aim::Predict(double time)
+{
+    if(!m_model_observer || m_model_observer->is_lost){
+        return nullptr;
+    }
+
+    // ExtendedKalmanFilter::predict() leaves x_post untouched.  Therefore a
+    // later real observation can still run the normal predict+update path from
+    // the last measured posterior instead of integrating prediction noise
+    // repeatedly.
+    const double dt = std::max(0.0, time);
+    target_state = m_model_observer->predict(dt);
     return createModel(target_state);
 }
 

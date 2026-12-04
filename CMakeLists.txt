@@ -59,7 +59,7 @@ include_directories(
 link_directories("/opt/MVS/lib")
 
 # 查找共同源文件（不含main）
-file(GLOB_RECURSE commonSources
+file(GLOB_RECURSE commonSources CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/Backbone/src/*.cpp"
     "${CMAKE_SOURCE_DIR}/io/src/*.cpp"
     "${CMAKE_SOURCE_DIR}/Armor/src/*.cpp"

@@ -1,0 +1,118 @@
+#include "camera_profile.hpp"
+
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <fmt/chrono.h>
+#include <fmt/format.h>
+#include <iomanip>
+
+#include "logger.hpp"
+
+namespace tools {
+
+CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
+                                         double duration_s)
+    : start_time_(std::chrono::steady_clock::now()),
+      duration_s_(duration_s > 0.0 ? duration_s : 60.0) {
+    try {
+        const char *override_dir = std::getenv("CAMERA_PROFILE_DIR");
+        const std::filesystem::path output_dir = override_dir && *override_dir
+            ? std::filesystem::path(override_dir)
+            : std::filesystem::path(project_root) / "logs" / "camera_profile";
+        std::filesystem::create_directories(output_dir);
+        path_ = (output_dir / fmt::format(
+            "auto_{:%Y-%m-%d_%H-%M-%S}.txt",
+            std::chrono::system_clock::now())).string();
+        writer_.open(path_, std::ios::out | std::ios::trunc);
+        if (!writer_.is_open()) {
+            tools::logger()->warn("Camera profile: cannot open {}", path_);
+            return;
+        }
+        writer_ << std::fixed << std::setprecision(3);
+        writer_ << "# camera_profile_version=1\n";
+        writer_ << "# duration_s=" << duration_s_ << "\n";
+        writer_ << "# tab-separated; one row per action loop\n";
+        writer_ << "elapsed_ms\tframe_index\tframe_age_ms\t"
+                   "camera_query_ms\tserial_query_ms\trecord_ms\t"
+                   "vision_ms\tcontrol_ms\tdisplay_ms\t"
+                   "detector_total_ms\tfind_light_ms\tfind_armor_ms\t"
+                   "extract_numbers_ms\tclassify_ms\tdetector_visualize_ms\t"
+                   "solve_pnp_ms\tekf_ms\tplanner_ms\t"
+                   "captured_frames\toverwritten_frames\tqueried_frames\t"
+                   "full_detection\tprediction_only\tprediction_age_ms\tmode\n";
+        writer_.flush();
+        tools::logger()->info("Camera profile: writing {}", path_);
+    } catch (const std::exception &error) {
+        tools::logger()->warn("Camera profile disabled: {}", error.what());
+    }
+}
+
+CameraProfileWriter::~CameraProfileWriter() {
+    if (writer_.is_open()) {
+        writer_.flush();
+        writer_.close();
+    }
+}
+
+void CameraProfileWriter::Record(std::uint64_t frame_index,
+                                 double frame_age_ms,
+                                 double camera_query_ms,
+                                 double serial_query_ms,
+                                 double record_ms,
+                                 double vision_ms,
+                                 double control_ms,
+                                 double display_ms,
+                                 double detector_total_ms,
+                                 double find_light_ms,
+                                 double find_armor_ms,
+                                 double extract_numbers_ms,
+                                 double classify_ms,
+                                 double detector_visualize_ms,
+                                 double solve_pnp_ms,
+                                 double ekf_ms,
+                                 double planner_ms,
+                                 std::uint64_t captured_frames,
+                                 std::uint64_t overwritten_frames,
+                                 std::uint64_t queried_frames,
+                                 bool detection_ran,
+                                 bool prediction_only,
+                                 double prediction_age_s,
+                                 int mode) {
+    if (!writer_.is_open()) return;
+    const double elapsed_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - start_time_).count();
+    if (elapsed_s > duration_s_) return;
+
+    writer_ << elapsed_s * 1000.0 << '\t'
+            << frame_index << '\t'
+            << frame_age_ms << '\t'
+            << camera_query_ms << '\t'
+            << serial_query_ms << '\t'
+            << record_ms << '\t'
+            << vision_ms << '\t'
+            << control_ms << '\t'
+            << display_ms << '\t'
+            << detector_total_ms << '\t'
+            << find_light_ms << '\t'
+            << find_armor_ms << '\t'
+            << extract_numbers_ms << '\t'
+            << classify_ms << '\t'
+            << detector_visualize_ms << '\t'
+            << solve_pnp_ms << '\t'
+            << ekf_ms << '\t'
+            << planner_ms << '\t'
+            << captured_frames << '\t'
+            << overwritten_frames << '\t'
+            << queried_frames << '\t'
+            << (detection_ran ? 1 : 0) << '\t'
+            << (prediction_only ? 1 : 0) << '\t'
+            << prediction_age_s * 1000.0 << '\t'
+            << mode << '\n';
+    ++records_;
+    // Keep the file useful if the process is stopped or power is removed,
+    // without forcing a flush on every camera frame.
+    if ((records_ & 63U) == 0U) writer_.flush();
+}
+
+}  // namespace tools

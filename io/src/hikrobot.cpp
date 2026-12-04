@@ -46,9 +46,19 @@ void HikRobot::Query(cv::Mat & img, time_point & timestamp)
 {
   CameraData data;
   queue_.pop(data);
+  queried_frames_.fetch_add(1, std::memory_order_relaxed);
 
   img = data.img;
   timestamp = data.timestamp;
+}
+
+HikRobot::CameraStats HikRobot::GetStats() const noexcept
+{
+  CameraStats stats;
+  stats.captured_frames = captured_frames_.load(std::memory_order_relaxed);
+  stats.overwritten_frames = overwritten_frames_.load(std::memory_order_relaxed);
+  stats.queried_frames = queried_frames_.load(std::memory_order_relaxed);
+  return stats;
 }
 
 void HikRobot::SetExposure(double exposure_us)
@@ -61,6 +71,8 @@ void HikRobot::capture_start()
 {
   capturing_ = false;
   capture_quit_ = false;
+  // Never deliver a frame captured before a camera reconnect.
+  queue_.clear();
 
   unsigned int ret;
 
@@ -131,7 +143,10 @@ void HikRobot::capture_start()
       cv::cvtColor(img, dst_image, type_map.at(pixel_type));
       img = dst_image;
 
-      queue_.push({img, timestamp});
+      if (queue_.push({img, timestamp})) {
+        overwritten_frames_.fetch_add(1, std::memory_order_relaxed);
+      }
+      captured_frames_.fetch_add(1, std::memory_order_relaxed);
 
       ret = MV_CC_FreeImageBuffer(handle_, &raw);
       if (ret != MV_OK) {

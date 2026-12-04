@@ -20,21 +20,26 @@ public:
   : max_size_(max_size), full_handler_(full_handler){}
 
   // 入队操作（生产者线程）
-  void push(const T & value)
+  // Returns true when an older item was discarded to make room for value.
+  // Existing callers may ignore the return value.
+  bool push(const T & value)
   {
     std::unique_lock<std::mutex> lock(mutex_);
+    bool overwritten = false;
 
     if (queue_.size() >= max_size_) {
       if (PopWhenFull) {
         queue_.pop();
+        overwritten = true;
       } else {
         full_handler_();
-        return;
+        return false;
       }
     }
     queue_.push(value);
     // 唤醒所有消费者线程
     not_empty_condition_.notify_all();
+    return overwritten;
   }
 
   // 消费者线程，取队列中第一个对象

@@ -7,6 +7,7 @@
 #include <iostream>
 #include <string>
 #include <fstream>
+#include <chrono>
 
 // ==================== 灯条检测 静态辅助函数 (来自 find_lights.cpp) ====================
 
@@ -527,15 +528,48 @@ void ArmorDetector::VisualizeResult(cv::Mat &src, const std::vector<Armor> &armo
 // ---- 一体化主接口 ----
 
 Armors ArmorDetector::Detect(Mat &img, int enemy_color) {
+    using clock = std::chrono::steady_clock;
+    const auto total_begin = clock::now();
+    last_profile_ = Profile{};
+
+    const auto light_begin = clock::now();
     LightBlobs light_blobs = FindLight(img, enemy_color);
-    if (light_blobs.size() < 2) return Armors();
+    last_profile_.find_light_ms = std::chrono::duration<double, std::milli>(
+        clock::now() - light_begin).count();
+    last_profile_.light_count = light_blobs.size();
+    if (light_blobs.size() < 2){
+        last_profile_.total_ms = std::chrono::duration<double, std::milli>(
+            clock::now() - total_begin).count();
+        return Armors();
+    }
 
+    const auto armor_begin = clock::now();
     Armors armors = FindArmor(img, light_blobs);
-    if (armors.empty()) return Armors();
+    last_profile_.find_armor_ms = std::chrono::duration<double, std::milli>(
+        clock::now() - armor_begin).count();
+    last_profile_.armor_count = armors.size();
+    if (armors.empty()){
+        last_profile_.total_ms = std::chrono::duration<double, std::milli>(
+            clock::now() - total_begin).count();
+        return Armors();
+    }
 
+    const auto extract_begin = clock::now();
     ExtractNumbers(img, armors);
+    last_profile_.extract_numbers_ms = std::chrono::duration<double, std::milli>(
+        clock::now() - extract_begin).count();
+
+    const auto classify_begin = clock::now();
     Classify(armors);
+    last_profile_.classify_ms = std::chrono::duration<double, std::milli>(
+        clock::now() - classify_begin).count();
+
+    const auto visualize_begin = clock::now();
     VisualizeResult(img, armors);
+    last_profile_.visualize_ms = std::chrono::duration<double, std::milli>(
+        clock::now() - visualize_begin).count();
+    last_profile_.total_ms = std::chrono::duration<double, std::milli>(
+        clock::now() - total_begin).count();
 
     return armors;
 }

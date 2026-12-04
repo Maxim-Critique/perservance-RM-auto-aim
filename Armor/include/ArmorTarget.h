@@ -24,6 +24,9 @@ public:
     // 主接口
     std::shared_ptr<KinematicModel> Estimate(
         const Armors &armors, double &time, bool visualize = false);
+    // Predict from the last EKF posterior without running detector/PnP.
+    // The caller supplies the elapsed time since the last real observation.
+    std::shared_ptr<KinematicModel> Predict(double time);
     // EKF的主要部分
     void Resolve(const Armors &armors, double time);
     // 匹配装甲板
