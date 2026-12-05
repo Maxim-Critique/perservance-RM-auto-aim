@@ -1,0 +1,17 @@
+开火模拟可视化修改记录
+日期：2026-12-05
+
+修改内容：
+1. 保留原有开火判定条件：弹道可解、规划有效、目标 yaw 对准、控制 yaw 对准、pitch 对准。
+2. 新增 Transmit.fire_simulation，默认 true。它只控制可视化模拟，不会设置串口数据中的真实 fire 位。
+3. 主相机窗口新增一行：
+   FIRE SIM:READY field:1 tx_fire:0
+   READY 表示当前帧满足开火条件；field:1 是模拟开火字段；tx_fire:0 表示实际仍未向电控请求开火。
+4. 如果条件不满足，窗口显示 FIRE SIM:WAIT field:0 tx_fire:0。
+5. 原有 Transmit.enable_fire 仍默认 false，只有它被显式打开时，真实串口 fire 字段才可能为 1；本次没有打开它，也没有修改电控代码。
+
+验证方式：
+1. 运行主流程并观察窗口底部的 FIRE SIM 行。
+2. 目标、规划和 yaw/pitch 均满足条件时，应显示 field:1；目标移动或规划无效时回到 field:0。
+3. 在 enable_fire=false 时，无论模拟显示是否 READY，窗口顶部的 tx_fire 和串口数据 fire 字段都应为 0。
+4. Windows 环境无 CMake/g++/ROS/OpenVINO，当前只完成源代码和配置静态检查，最终显示及串口字段需在 Ubuntu/实机验证。

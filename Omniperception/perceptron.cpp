@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
+#include <stdexcept>
 #include <thread>
 
 #include <fmt/core.h>
@@ -40,10 +42,32 @@ Perceptron::Perceptron(
         show_visualization_ = false;
     }
 
-    detector1_ = std::make_unique<ArmorDetector>(
-        "../model/usb.onnx", "../model/label.txt", 0.7, 100, std::vector<std::string>{"negative","outpost","base"});
-    detector2_ = std::make_unique<ArmorDetector>(
-        "../model/usb.onnx", "../model/label.txt", 0.7, 100, std::vector<std::string>{"negative","outpost","base"});
+    YAML::Node config = YAML::LoadFile(config_path);
+    const auto algorithm = config["Algorithm"];
+    const auto backend = algorithm && algorithm["backend"]
+        ? algorithm["backend"].as<std::string>() : "legacy";
+    if (backend == "tongji") {
+        std::filesystem::path tongji_config = algorithm["config"].as<std::string>();
+        if (tongji_config.is_relative()) {
+            tongji_config = std::filesystem::path(config_path).parent_path() / tongji_config;
+        }
+        const auto tongji_path = std::filesystem::weakly_canonical(tongji_config).string();
+        detector1_ = std::make_unique<ArmorDetector>(tongji_path, true);
+        detector2_ = std::make_unique<ArmorDetector>(tongji_path, true);
+        // OpenCV VideoCapture delivers BGR frames, unlike HikRobot's RGB
+        // Bayer conversion used by the primary camera.
+        detector1_->SetInputRgb(false);
+        detector2_->SetInputRgb(false);
+    } else if (backend == "legacy") {
+        detector1_ = std::make_unique<ArmorDetector>(
+            "../model/usb.onnx", "../model/label.txt", 0.7, 100,
+            std::vector<std::string>{"negative","outpost","base"});
+        detector2_ = std::make_unique<ArmorDetector>(
+            "../model/usb.onnx", "../model/label.txt", 0.7, 100,
+            std::vector<std::string>{"negative","outpost","base"});
+    } else {
+        throw std::invalid_argument("Unknown Algorithm.backend: " + backend);
+    }
 
     tools::logger()->info("Initializing Perceptron with 2 cameras using Recognition module...enemy_color: {}", enemy_color);
 

@@ -34,6 +34,20 @@ public:
         dg.Vision2Control();
     }
 
+    // Preserve a vision-side bounded search command.  This is deliberately a
+    // separate state from UsbSearch: found=2 is the existing wire-level
+    // search indication, but the main camera owns this command and the USB
+    // auxiliary detector must not overwrite it.
+    void LostSearch(Data_Get& dg) {
+        if (dg.raw_data[18] != 2) {
+            Suppress(dg);
+            return;
+        }
+        mode_ = Mode::LostSearch;
+        last_dg_ = dg;
+        last_dg_.raw_data[19] = 0;
+    }
+
     bool UsbActive() const {
         return mode_ == Mode::UsbSearch || mode_ == Mode::HoldUsb || mode_ == Mode::Lost;
     }
@@ -48,13 +62,14 @@ public:
             case Mode::HoldMain: return "HoldMain";
             case Mode::UsbSearch: return "UsbSearch";
             case Mode::HoldUsb: return "HoldUsb";
+            case Mode::LostSearch: return "LostSearch";
             case Mode::Lost: return "Lost";
         }
         return "Unknown";
     }
 
 private:
-    enum class Mode { MainTrack, HoldMain, UsbSearch, HoldUsb, Lost };
+    enum class Mode { MainTrack, HoldMain, UsbSearch, HoldUsb, LostSearch, Lost };
     Mode mode_;
     time_point hold_deadline_{};
     Data_Get last_dg_{};
@@ -65,11 +80,15 @@ private:
             if (now >= hold_deadline_) mode_ = Mode::Lost;
             return;
         }
-        if (found == 2 && mode_ != Mode::HoldUsb) { mode_ = Mode::UsbSearch; return; }
+        if (found == 2 && mode_ != Mode::HoldUsb && mode_ != Mode::LostSearch) {
+            mode_ = Mode::UsbSearch;
+            return;
+        }
         switch (mode_) {
             case Mode::MainTrack: EnterHoldMain(now); break;
             case Mode::UsbSearch: EnterHoldUsb(now); break;
             case Mode::HoldUsb: if (now >= hold_deadline_) mode_ = Mode::Lost; break;
+            case Mode::LostSearch: mode_ = Mode::Lost; break;
             case Mode::Lost: break;
             case Mode::HoldMain: break;
         }

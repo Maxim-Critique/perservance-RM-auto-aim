@@ -30,7 +30,7 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
             return;
         }
         writer_ << std::fixed << std::setprecision(3);
-        writer_ << "# camera_profile_version=1\n";
+        writer_ << "# camera_profile_version=3\n";
         writer_ << "# duration_s=" << duration_s_ << "\n";
         writer_ << "# tab-separated; one row per action loop\n";
         writer_ << "elapsed_ms\tframe_index\tframe_age_ms\t"
@@ -40,7 +40,15 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
                    "extract_numbers_ms\tclassify_ms\tdetector_visualize_ms\t"
                    "solve_pnp_ms\tekf_ms\tplanner_ms\t"
                    "captured_frames\toverwritten_frames\tqueried_frames\t"
-                   "full_detection\tprediction_only\tprediction_age_ms\tmode\n";
+                   "full_detection\tprediction_only\tprediction_age_ms\tmode\t"
+                   "aim_locked\tobserver_present\tobserver_lost\t"
+                   "model_available\tplan_valid\tselected_index\t"
+                   "preferred_index\tlegacy_nearest_index\t"
+                   "target_yaw_deg\tmanage_yaw_deg\tobserved_yaw_deg\t"
+                   "selection_offset_m\tmodel_observation_error_m\t"
+                   "safety_suppressed\ttracking_frame_phase\t"
+                   "lost_search_active\tlost_search_direction\t"
+                   "lost_search_yaw_deg\tstate_mode\n";
         writer_.flush();
         tools::logger()->info("Camera profile: writing {}", path_);
     } catch (const std::exception &error) {
@@ -78,7 +86,26 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  bool detection_ran,
                                  bool prediction_only,
                                  double prediction_age_s,
-                                 int mode) {
+                                 int mode,
+                                 bool aim_locked,
+                                 bool observer_present,
+                                 bool observer_lost,
+                                 bool model_available,
+                                 bool plan_valid,
+                                 int selected_index,
+                                 int preferred_index,
+                                 int legacy_nearest_index,
+                                 double target_yaw_deg,
+                                 double manage_yaw_deg,
+                                 double observed_yaw_deg,
+                                 double selection_offset_m,
+                                 double model_observation_error_m,
+                                 bool safety_suppressed,
+                                 int tracking_frame_phase,
+                                 bool lost_search_active,
+                                 int lost_search_direction,
+                                 double lost_search_yaw_deg,
+                                 const std::string &state_mode) {
     if (!writer_.is_open()) return;
     const double elapsed_s = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - start_time_).count();
@@ -108,7 +135,26 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << (detection_ran ? 1 : 0) << '\t'
             << (prediction_only ? 1 : 0) << '\t'
             << prediction_age_s * 1000.0 << '\t'
-            << mode << '\n';
+            << mode << '\t'
+            << (aim_locked ? 1 : 0) << '\t'
+            << (observer_present ? 1 : 0) << '\t'
+            << (observer_lost ? 1 : 0) << '\t'
+            << (model_available ? 1 : 0) << '\t'
+            << (plan_valid ? 1 : 0) << '\t'
+            << selected_index << '\t'
+            << preferred_index << '\t'
+            << legacy_nearest_index << '\t'
+            << target_yaw_deg << '\t'
+            << manage_yaw_deg << '\t'
+            << observed_yaw_deg << '\t'
+            << selection_offset_m << '\t'
+            << model_observation_error_m << '\t'
+            << (safety_suppressed ? 1 : 0) << '\t'
+            << tracking_frame_phase << '\t'
+            << (lost_search_active ? 1 : 0) << '\t'
+            << lost_search_direction << '\t'
+            << lost_search_yaw_deg << '\t'
+            << state_mode << '\n';
     ++records_;
     // Keep the file useful if the process is stopped or power is removed,
     // without forcing a flush on every camera frame.

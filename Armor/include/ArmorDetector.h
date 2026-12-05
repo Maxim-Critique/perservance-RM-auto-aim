@@ -7,6 +7,9 @@
 #include <fstream>
 #include <mutex>
 #include <cstddef>
+#include <memory>
+
+class TongjiVisionDetector;
 
 class ArmorDetector {
 public:
@@ -26,8 +29,12 @@ public:
         const double classify_threshold, const int binary_threshold = 180,
         const std::vector<std::string> &ignore_classes = {});
 
+    explicit ArmorDetector(const std::string &tongji_config_path, bool tongji_backend);
+    ~ArmorDetector();
+
     // 一体化主接口：灯条检测 → 装甲板匹配 → 数字分类 → 可视化
-    Armors Detect(Mat &img, int enemy_color);
+    Armors Detect(Mat &img, int enemy_color, int armor_mode = 0);
+    void SetInputRgb(bool input_rgb);
     Profile GetLastProfile() const { return last_profile_; }
 
 private:
@@ -53,6 +60,7 @@ private:
     double classify_threshold_;
     std::mutex mutex_;
     Profile last_profile_;
+    std::unique_ptr<TongjiVisionDetector> tongji_detector_;
 };
 
 #endif

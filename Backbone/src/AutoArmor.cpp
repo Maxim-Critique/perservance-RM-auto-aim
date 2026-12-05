@@ -1,18 +1,47 @@
 #include "AutoArmor.h"
+#include <algorithm>
 #include <cmath>
 #include <exception>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 
+namespace
+{
+double WrapYaw(double yaw)
+{
+    return std::remainder(yaw, 2.0 * PI);
+}
+
+bool ValidTimestamp(const time_point &timestamp)
+{
+    return timestamp.time_since_epoch().count() > 0;
+}
+}
+
 AutoArmor::AutoArmor(){
-    readYAML(YamlPath);
-    find_ptr = std::make_unique<ArmorDetector>(
-        "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
-        std::vector<std::string>{"negative","outpost","base"});
+    const auto yaml = readYAML(YamlPath);
+    const auto algorithm = yaml["Algorithm"];
+    const auto backend = algorithm && algorithm["backend"]
+        ? algorithm["backend"].as<std::string>() : "legacy";
+    if (backend == "tongji") {
+        std::filesystem::path config_path = algorithm["config"].as<std::string>();
+        if (config_path.is_relative()) {
+            config_path = std::filesystem::path(YamlPath).parent_path() / config_path;
+        }
+        tongji_config_path_ = std::filesystem::weakly_canonical(config_path).string();
+        use_tongji_ = true;
+        find_ptr = std::make_unique<ArmorDetector>(tongji_config_path_, true);
+    } else if (backend == "legacy") {
+        find_ptr = std::make_unique<ArmorDetector>(
+            "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
+            std::vector<std::string>{"negative","outpost","base"});
+    } else {
+        throw std::invalid_argument("Unknown Algorithm.backend: " + backend);
+    }
     planner_ptr = std::make_unique<Planner>();
     solve_ptr = std::make_unique<Slover>();
     last_time = std::chrono::steady_clock::now()-std::chrono::seconds(4);
-    last_detection_attempt_time_ = last_time;
     time_interval = 4.0; 
 }
 bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
@@ -24,39 +53,51 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     dg.Vision2Control();
     const bool mode_changed = ds.armor_or_buff != last_mode_;
     if(mode_changed){
-        if(ds.armor_or_buff == 3) find_ptr = std::make_unique<ArmorDetector>(
-            "../model/outpost.onnx", "../model/label.txt", 0.7, 100,
-            std::vector<std::string>{"negative","base"});
-        else find_ptr = std::make_unique<ArmorDetector>(
-            "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
-            std::vector<std::string>{"negative","outpost","base"});
+        if (!use_tongji_) {
+            if(ds.armor_or_buff == 3) find_ptr = std::make_unique<ArmorDetector>(
+                "../model/outpost.onnx", "../model/label.txt", 0.7, 100,
+                std::vector<std::string>{"negative","base"});
+            else find_ptr = std::make_unique<ArmorDetector>(
+                "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
+                std::vector<std::string>{"negative","outpost","base"});
+        }
         // A mode switch changes the detector/model semantics.  Never carry an
         // armor EKF into the new mode, and force a fresh full detection.
         aim_ptr.reset();
-        has_detection_attempt_ = false;
+        tracking_frame_phase_ = 0;
+        recent_yaw_deltas_.clear();
+        has_last_tracking_yaw_ = false;
+        last_motion_direction_ = 0;
+        lost_search_active_ = false;
         prediction_blocked_ = false;
         last_mode_ = ds.armor_or_buff;
     }
 
     const bool locked = aim_ptr && aim_ptr->m_model_observer &&
         !aim_ptr->m_model_observer->is_lost;
-    const double since_detection_attempt = has_detection_attempt_
-        ? std::chrono::duration<double>(
-            ds.timestamp - last_detection_attempt_time_).count()
-        : std::numeric_limits<double>::infinity();
-    const bool detection_due = !locked || !has_detection_attempt_ ||
-        mode_changed || since_detection_attempt >= redetect_period_s_;
+    last_stage_profile_.aim_locked = locked;
+    last_stage_profile_.observer_present =
+        aim_ptr && static_cast<bool>(aim_ptr->m_model_observer);
+    last_stage_profile_.observer_lost =
+        !last_stage_profile_.observer_present ||
+        aim_ptr->m_model_observer->is_lost;
+    // A locked target is reclassified only on the first two frames of each
+    // six-frame cycle.  The remaining four frames use the existing EKF
+    // prediction, unless the observer drops lock and forces an immediate
+    // detection attempt.
+    const int frame_phase = tracking_frame_phase_;
+    const bool detection_due = !locked ||
+        frame_phase < redetect_active_frames_;
 
     Armors armors_;
     std::shared_ptr<KinematicModel> model;
     bool prediction_only = false;
+    bool fresh_observation_accepted = false;
     if(detection_due){
         last_detection_ran_ = true;
-        last_detection_attempt_time_ = ds.timestamp;
-        has_detection_attempt_ = true;
 
         const auto detector_begin = std::chrono::steady_clock::now();
-        auto armors = find_ptr->Detect(img, ds.color);
+        auto armors = find_ptr->Detect(img, ds.color, static_cast<int>(ds.armor_or_buff));
         const auto detector_end = std::chrono::steady_clock::now();
         const auto detector_profile = find_ptr->GetLastProfile();
         last_stage_profile_.detector_total_ms =
@@ -78,10 +119,14 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             if(!armors_.empty()){
                 if(show)ShowArmors(armors_,img);
                 const auto ekf_begin = std::chrono::steady_clock::now();
-                model = aim_ptr->Estimate(armors_, time_interval, show != 0.0);
+                model = aim_ptr->Estimate(
+                    armors_, time_interval, show_motion_state);
                 last_stage_profile_.ekf_ms =
                     std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - ekf_begin).count();
+                fresh_observation_accepted = model && aim_ptr &&
+                    aim_ptr->m_model_observer &&
+                    !aim_ptr->m_model_observer->is_lost;
             }
         }
     }
@@ -105,16 +150,74 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         }
     }
 
-    if(!model)return false;
-    if(!aim_ptr->m_model_observer ||
-       aim_ptr->m_model_observer->is_lost){
+    last_stage_profile_.observer_present =
+        aim_ptr && static_cast<bool>(aim_ptr->m_model_observer);
+    last_stage_profile_.observer_lost =
+        !last_stage_profile_.observer_present ||
+        aim_ptr->m_model_observer->is_lost;
+    last_stage_profile_.aim_locked =
+        last_stage_profile_.observer_present &&
+        !last_stage_profile_.observer_lost;
+
+    const bool locked_after_frame = last_stage_profile_.aim_locked;
+    if (locked_after_frame) {
+        // A failed active detection must not consume the four prediction
+        // frames.  Retry on the next frame until a real observation is
+        // accepted; only then advance the six-frame phase.
+        if (detection_due && !fresh_observation_accepted) {
+            tracking_frame_phase_ = 0;
+        } else {
+            tracking_frame_phase_ =
+                (tracking_frame_phase_ + 1) % redetect_cycle_frames_;
+        }
+    } else {
+        tracking_frame_phase_ = 0;
+    }
+    // Record the phase used to make this frame's decision, not the phase
+    // already advanced for the next frame.
+    last_stage_profile_.tracking_frame_phase = frame_phase;
+
+    const auto handle_lost_frame = [&]() {
+        tracking_frame_phase_ = 0;
+        last_stage_profile_.tracking_frame_phase = 0;
+        if (BeginLostSearch(ds) && SendLostSearch(ds, dg)) {
+            safety_suppressed_ = true;
+            last_stage_profile_.safety_suppressed = true;
+            last_stage_profile_.lost_search_active = true;
+            last_stage_profile_.lost_search_direction = lost_search_direction_;
+            last_stage_profile_.lost_search_yaw_deg = tools::R2D(lost_search_yaw_);
+            if(show){
+                cv::putText(
+                    img,
+                    cv::format("LOST SEARCH yaw:%+.1f deg dir:%+d",
+                               last_stage_profile_.lost_search_yaw_deg,
+                               lost_search_direction_),
+                    cv::Point(20, 125), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+                    cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
+            }
+            return;
+        }
+        lost_search_active_ = false;
         safety_suppressed_ = true;
+        last_stage_profile_.safety_suppressed = true;
         if(show){
             cv::putText(
-                img, "COMMAND SUPPRESSED: TRACKER LOST",
+                img, "COMMAND SUPPRESSED: NO VALID MODEL",
                 cv::Point(20, 125), cv::FONT_HERSHEY_SIMPLEX, 0.65,
                 cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
         }
+    };
+    if(!model){
+        // A prediction timeout no longer freezes the command: if recent
+        // motion is available, handle_lost_frame emits a bounded reverse
+        // search command with found=2 and fire=0.
+        handle_lost_frame();
+        return false;
+    }
+    last_stage_profile_.model_available = true;
+    if(!aim_ptr->m_model_observer ||
+       aim_ptr->m_model_observer->is_lost){
+        handle_lost_frame();
         return false;
     }
 
@@ -137,6 +240,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - planner_begin).count();
         safety_suppressed_ = true;
+        last_stage_profile_.safety_suppressed = true;
         tools::logger()->error(
             "Suppress aim command: planner rejected state: {}",
             error.what());
@@ -152,6 +256,13 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - planner_begin).count();
     const auto &plan = planner_ptr->GetDebugInfo();
+    last_stage_profile_.plan_valid = plan.valid;
+    last_stage_profile_.selected_index = plan.selected_index;
+    last_stage_profile_.preferred_index = plan.preferred_index;
+    last_stage_profile_.legacy_nearest_index = plan.legacy_nearest_index;
+    last_stage_profile_.selection_offset_m = plan.selection_offset_m;
+    last_stage_profile_.target_yaw_deg = tools::R2D(gimbal_angle.target_yaw);
+    last_stage_profile_.manage_yaw_deg = tools::R2D(gimbal_angle.manage_yaw);
     bool has_observation_debug = false;
     double observed_yaw = 0.0;
     double model_observation_error =
@@ -177,12 +288,27 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             has_observation_debug = std::isfinite(model_observation_error);
         }
     }
+    last_stage_profile_.observed_yaw_deg = tools::R2D(observed_yaw);
+    last_stage_profile_.model_observation_error_m =
+        std::isfinite(model_observation_error) ? model_observation_error : 0.0;
     const bool model_consistent = prediction_only
         ? plan.valid && plan.selected_index >= 0 &&
           std::isfinite(last_prediction_age_s_) &&
           last_prediction_age_s_ <= max_prediction_hold_s_
         : has_observation_debug &&
           model_observation_error <= max_model_observation_error_m;
+    const auto yaw_error_deg = [&](double desired_yaw) {
+        return std::abs(tools::R2D(_std_radian(
+            desired_yaw + tools::D2R(compensate_yaw) -
+            ds.camera_yaw_angle)));
+    };
+    const bool fire_condition_met = model_consistent && plan.valid &&
+        plan.ballistic_solvable &&
+        yaw_error_deg(gimbal_angle.target_yaw) < 1.5 &&
+        yaw_error_deg(gimbal_angle.manage_yaw) < 1.5 &&
+        std::abs(tools::R2D(
+            gimbal_angle.target_pitch - ds.camera_pitch_angle) +
+            compensate_pitch) < 1.5;
     if(!prediction_only){
         prediction_blocked_ = !model_consistent;
     }
@@ -208,8 +334,8 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
                 cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
             cv::putText(
                 img,
-                enable_fire ? "FIRE REQUEST: ENABLED"
-                            : "FIRE REQUEST: DISABLED",
+                enable_fire ? "TX FIRE: ENABLED"
+                            : "TX FIRE: DISABLED",
                 cv::Point(20, 185), cv::FONT_HERSHEY_SIMPLEX, 0.65,
                 enable_fire ? cv::Scalar(0, 0, 255)
                             : cv::Scalar(0, 255, 0),
@@ -236,9 +362,26 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
                     cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
             }
         }
+        const bool simulated_fire_field =
+            fire_simulation && fire_condition_met;
+        cv::putText(
+            img,
+            cv::format("FIRE SIM:%s field:%d tx_fire:%d",
+                       simulated_fire_field ? "READY" : "WAIT",
+                       simulated_fire_field ? 1 : 0,
+                       (enable_fire && fire_condition_met) ? 1 : 0),
+            cv::Point(20, 275), cv::FONT_HERSHEY_SIMPLEX, 0.65,
+            simulated_fire_field ? cv::Scalar(0, 165, 255)
+                                 : cv::Scalar(0, 255, 0),
+            2, cv::LINE_AA);
     }
     if(!model_consistent){
+        // This is a safety mismatch, not a confirmed observer loss.  Do not
+        // emit a search command from this branch; the next frame will retry
+        // the active detection phase.
+        lost_search_active_ = false;
         safety_suppressed_ = true;
+        last_stage_profile_.safety_suppressed = true;
         static time_point last_warning{};
         if(last_warning.time_since_epoch().count() == 0 ||
            std::chrono::duration<double>(
@@ -251,7 +394,100 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         }
         return false;
     }
+    const bool reacquired_after_search = lost_search_active_;
+    lost_search_active_ = false;
+    if(reacquired_after_search){
+        // Do not treat the bounded recovery sweep itself as target motion.
+        // Start a fresh direction history from the first reacquired frame.
+        recent_yaw_deltas_.clear();
+        has_last_tracking_yaw_ = false;
+        last_motion_direction_ = 0;
+    }
+    UpdateTrackingMotion(gimbal_angle.target_yaw, ds.timestamp);
+    last_stage_profile_.tracking_frame_phase = frame_phase;
     Transmit(gimbal_angle,ds,dg);
+    return true;
+}
+
+void AutoArmor::UpdateTrackingMotion(
+    double target_yaw, const time_point &timestamp)
+{
+    if(!std::isfinite(target_yaw)) return;
+
+    const double wrapped_yaw = WrapYaw(target_yaw);
+    if(has_last_tracking_yaw_){
+        const double delta = WrapYaw(wrapped_yaw - last_tracking_yaw_);
+        const bool timestamp_ok = !ValidTimestamp(last_tracking_timestamp_) ||
+            !ValidTimestamp(timestamp) || timestamp >= last_tracking_timestamp_;
+        if(timestamp_ok && std::abs(delta) >= tools::D2R(0.05)){
+            recent_yaw_deltas_.push_back(delta);
+            while(recent_yaw_deltas_.size() > 6) recent_yaw_deltas_.pop_front();
+            if(std::abs(delta) >= tools::D2R(0.10)){
+                last_motion_direction_ = delta > 0.0 ? 1 : -1;
+            }
+        }
+    }
+    last_tracking_yaw_ = wrapped_yaw;
+    if(ValidTimestamp(timestamp)) last_tracking_timestamp_ = timestamp;
+    has_last_tracking_yaw_ = true;
+}
+
+int AutoArmor::DetermineLostSearchDirection() const
+{
+    double accumulated_delta = 0.0;
+    for(const double delta : recent_yaw_deltas_) accumulated_delta += delta;
+
+    int motion_direction = 0;
+    if(std::abs(accumulated_delta) >= tools::D2R(0.20)){
+        motion_direction = accumulated_delta > 0.0 ? 1 : -1;
+    }else{
+        motion_direction = last_motion_direction_;
+    }
+
+    // A stationary target has no measurable sign.  Use a deterministic left
+    // fallback so the search still moves, while all moving-target cases use
+    // the reverse of the measured last motion.
+    if(motion_direction == 0) motion_direction = 1;
+    return -motion_direction;
+}
+
+bool AutoArmor::BeginLostSearch(const Data_Save &ds)
+{
+    if(lost_search_active_) return true;
+    if(!has_last_tracking_yaw_) return false;
+
+    lost_search_direction_ = DetermineLostSearchDirection();
+    lost_search_origin_yaw_ = last_tracking_yaw_;
+    lost_search_yaw_ = lost_search_origin_yaw_;
+    lost_search_start_time_ = ValidTimestamp(ds.timestamp)
+        ? ds.timestamp : last_tracking_timestamp_;
+    lost_search_active_ = true;
+    return true;
+}
+
+bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
+{
+    if(!lost_search_active_ || lost_search_direction_ == 0) return false;
+
+    double elapsed_s = 0.0;
+    if(ValidTimestamp(ds.timestamp) && ValidTimestamp(lost_search_start_time_)){
+        elapsed_s = std::chrono::duration<double>(
+            ds.timestamp - lost_search_start_time_).count();
+        if(!std::isfinite(elapsed_s) || elapsed_s < 0.0) elapsed_s = 0.0;
+    }
+    const double offset_deg = std::min(
+        lost_search_span_deg_, lost_search_speed_deg_s_ * elapsed_s);
+    lost_search_yaw_ = WrapYaw(
+        lost_search_origin_yaw_ +
+        lost_search_direction_ * tools::D2R(offset_deg));
+
+    const int32_t yaw = static_cast<int32_t>(std::lround(
+        (tools::R2D(lost_search_yaw_) + compensate_yaw) * 1e4));
+    const int32_t pitch = static_cast<int32_t>(std::lround(
+        (tools::R2D(ds.camera_pitch_angle) + compensate_pitch) * 1e4));
+    // found=2 is the established non-fire search indication used by the
+    // existing protocol.  No electrical-control code or fire flag changes.
+    dg.Vision2Control(yaw, pitch, 0, 2, 0);
     return true;
 }
 
@@ -342,6 +578,8 @@ int AutoArmor::FoundID(string x) {
         return 7;
     } else if (x == "base") {
         return 8;
+    } else if (x == "sentry") {
+        return 7;
     } else {
         return std::stoi(x);
     }
@@ -356,6 +594,10 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             config["Transmit"]["enable_fire"];
         enable_fire = enable_fire_node
             ? enable_fire_node.as<bool>() : false;
+        const YAML::Node fire_simulation_node =
+            config["Transmit"]["fire_simulation"];
+        fire_simulation = fire_simulation_node
+            ? fire_simulation_node.as<bool>() : true;
         const YAML::Node max_model_error_node =
             config["Planer"]["max_model_observation_error_m"];
         max_model_observation_error_m = max_model_error_node
@@ -366,25 +608,50 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
                 "Planer.max_model_observation_error_m must be positive");
         }
         const YAML::Node track_node = config["Track"];
-        const YAML::Node redetect_period_node =
-            track_node ? track_node["redetect_period_s"] : YAML::Node{};
-        redetect_period_s_ = redetect_period_node
-            ? redetect_period_node.as<double>() : 0.20;
+        const YAML::Node cycle_frames_node =
+            track_node ? track_node["redetect_cycle_frames"] : YAML::Node{};
+        const YAML::Node active_frames_node =
+            track_node ? track_node["redetect_active_frames"] : YAML::Node{};
+        redetect_cycle_frames_ = cycle_frames_node
+            ? cycle_frames_node.as<int>() : 6;
+        redetect_active_frames_ = active_frames_node
+            ? active_frames_node.as<int>() : 2;
         const YAML::Node prediction_hold_node =
             track_node ? track_node["max_prediction_hold_s"] : YAML::Node{};
         max_prediction_hold_s_ = prediction_hold_node
             ? prediction_hold_node.as<double>() : 0.50;
-        if(!std::isfinite(redetect_period_s_) ||
-           redetect_period_s_ < 0.05){
+        const YAML::Node search_span_node =
+            track_node ? track_node["lost_search_span_deg"] : YAML::Node{};
+        const YAML::Node search_speed_node =
+            track_node ? track_node["lost_search_speed_deg_s"] : YAML::Node{};
+        lost_search_span_deg_ = search_span_node
+            ? search_span_node.as<double>() : 10.0;
+        lost_search_speed_deg_s_ = search_speed_node
+            ? search_speed_node.as<double>() : 10.0;
+        if(redetect_cycle_frames_ < 1 ||
+           redetect_active_frames_ < 1 ||
+           redetect_active_frames_ > redetect_cycle_frames_){
             throw std::runtime_error(
-                "Track.redetect_period_s must be finite and >= 0.05");
+                "Track redetect frame counts must satisfy 1 <= active <= cycle");
         }
         if(!std::isfinite(max_prediction_hold_s_) ||
-           max_prediction_hold_s_ < redetect_period_s_){
+           max_prediction_hold_s_ <= 0.0){
             throw std::runtime_error(
-                "Track.max_prediction_hold_s must be finite and >= redetect_period_s");
+                "Track.max_prediction_hold_s must be finite and positive");
+        }
+        if(!std::isfinite(lost_search_span_deg_) ||
+           lost_search_span_deg_ <= 0.0 ||
+           !std::isfinite(lost_search_speed_deg_s_) ||
+           lost_search_speed_deg_s_ <= 0.0){
+            throw std::runtime_error(
+                "Track lost-search span and speed must be finite and positive");
         }
         show = config["Camera"]["show"].as<int>();
+        const YAML::Node motion_state_node = config["Camera"][
+            "show_motion_state"];
+        show_motion_state = motion_state_node
+            ? motion_state_node.as<int>() != 0
+            : false;
     } catch (const YAML::Exception& e) {
         throw std::runtime_error("YAML Error: " + std::string(e.what()) + "AutoArmor");
     }

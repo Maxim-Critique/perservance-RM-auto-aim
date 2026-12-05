@@ -40,7 +40,26 @@ public:
                 bool detection_ran,
                 bool prediction_only,
                 double prediction_age_s,
-                int mode);
+                int mode,
+                bool aim_locked,
+                bool observer_present,
+                bool observer_lost,
+                bool model_available,
+                bool plan_valid,
+                int selected_index,
+                int preferred_index,
+                int legacy_nearest_index,
+                double target_yaw_deg,
+                double manage_yaw_deg,
+                double observed_yaw_deg,
+                double selection_offset_m,
+                double model_observation_error_m,
+                bool safety_suppressed,
+                int tracking_frame_phase,
+                bool lost_search_active,
+                int lost_search_direction,
+                double lost_search_yaw_deg,
+                const std::string &state_mode);
 
     bool Enabled() const { return writer_.is_open(); }
     const std::string &Path() const { return path_; }

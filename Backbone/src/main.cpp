@@ -1,8 +1,10 @@
 #include <unistd.h>
 #include <fcntl.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <linux/videodev2.h>
 #include <systemd/sd-daemon.h>
 #include "AutoArmor.h"
@@ -52,6 +54,14 @@ int main()
     auto exposure_armor = yaml["Camera"]["exposure_armor"].as<double>();
     auto exposure_buff = yaml["Camera"]["exposure_buff"].as<double>();
     auto show = yaml["Camera"]["show"].as<int>();
+    const auto display_width_node = yaml["Camera"]["display_max_width"];
+    const auto display_height_node = yaml["Camera"]["display_max_height"];
+    int display_max_width = display_width_node
+        ? display_width_node.as<int>() : 960;
+    int display_max_height = display_height_node
+        ? display_height_node.as<int>() : 720;
+    if(display_max_width <= 0) display_max_width = 960;
+    if(display_max_height <= 0) display_max_height = 720;
     tools::Exiter exiter;
     std::unique_ptr<io::HikRobot> camera_ = std::make_unique<io::HikRobot>(exposure_armor, 0, "2bdf:0001");
     std::unique_ptr<io::SerialPort> serial_ = std::make_unique<io::SerialPort>("/dev/ttyACM0");
@@ -102,6 +112,9 @@ int main()
         bool frame_detection_ran = false;
         bool frame_prediction_only = false;
         double frame_prediction_age_s = 0.0;
+        bool frame_safety_suppressed = false;
+        bool frame_lost_search = false;
+        std::string frame_state_mode = "NonArmor";
         AutoArmor::StageProfile frame_stage_profile{};
         auto stage_begin = std::chrono::steady_clock::now();
         camera_->Query(img,t);
@@ -138,17 +151,20 @@ int main()
             frame_prediction_only = armor_->LastPredictionOnly();
             frame_prediction_age_s = armor_->LastPredictionAgeSeconds();
             frame_stage_profile = armor_->LastStageProfile();
-            const bool safety_suppressed = armor_->SafetySuppressed();
+            frame_safety_suppressed = armor_->SafetySuppressed();
+            frame_lost_search = armor_->LostSearchActive();
             if(!perceptron) perceptron = std::make_unique<Omniperception::Perceptron>(usb_camera0.get(), usb_camera2.get(), ds.color, YamlPath);
             auto& state = AimStateMachine::Instance();
-            if(!safety_suppressed && state.NeedPerceptron(dg)){
+            if(!frame_safety_suppressed && state.NeedPerceptron(dg)){
                 auto list = perceptron->GetDetectionQueue();
                 if(!list.empty()) dg.Vision2Control((tools::R2D(_std_radian(ds.camera_yaw_angle+ list[0].delta_yaw)))*1e4,tools::R2D(list[0].delta_pitch)*1e4,0,2,0);
                 ros2_->publish(ds.go_back);
             }else if(ds.go_back == 1) ros2_->publish(1);
             else ros2_->publish(0);
-            if(safety_suppressed) state.Suppress(dg);
+            if(frame_lost_search) state.LostSearch(dg);
+            else if(frame_safety_suppressed) state.Suppress(dg);
             else state.Step(t, dg);
+            frame_state_mode = state.ModeName();
             perceptron->SetActive(state.UsbActive());
         }else{
             if(ds.armor_or_buff != last_mode) camera_->SetExposure(exposure_buff);
@@ -182,7 +198,19 @@ int main()
         if(show)
         {            
             drawAngleInfo(img, ds, dg);
-            imshow("image", img);
+            // Resize only the display copy. Detection, calibration and the
+            // recorded camera frame keep their original pixels and field of
+            // view; INTER_AREA preserves the complete view without cropping.
+            cv::Mat display_img = img;
+            if(!img.empty() &&
+               (img.cols > display_max_width || img.rows > display_max_height)){
+                const double scale = std::min(
+                    static_cast<double>(display_max_width) / img.cols,
+                    static_cast<double>(display_max_height) / img.rows);
+                cv::resize(img, display_img, cv::Size(), scale, scale,
+                           cv::INTER_AREA);
+            }
+            imshow("image", display_img);
             cv::waitKey(1);
         }
         stage_end = std::chrono::steady_clock::now();
@@ -208,7 +236,26 @@ int main()
             frame_camera_stats.overwritten_frames,
             frame_camera_stats.queried_frames,
             frame_detection_ran, frame_prediction_only,
-            frame_prediction_age_s, static_cast<int>(ds.armor_or_buff));
+             frame_prediction_age_s, static_cast<int>(ds.armor_or_buff),
+             frame_stage_profile.aim_locked,
+             frame_stage_profile.observer_present,
+             frame_stage_profile.observer_lost,
+             frame_stage_profile.model_available,
+             frame_stage_profile.plan_valid,
+             frame_stage_profile.selected_index,
+             frame_stage_profile.preferred_index,
+             frame_stage_profile.legacy_nearest_index,
+             frame_stage_profile.target_yaw_deg,
+             frame_stage_profile.manage_yaw_deg,
+             frame_stage_profile.observed_yaw_deg,
+             frame_stage_profile.selection_offset_m,
+             frame_stage_profile.model_observation_error_m,
+             frame_safety_suppressed,
+             frame_stage_profile.tracking_frame_phase,
+             frame_stage_profile.lost_search_active,
+             frame_stage_profile.lost_search_direction,
+             frame_stage_profile.lost_search_yaw_deg,
+             frame_state_mode);
 
         ++profile_loop_count;
         const auto profile_now = std::chrono::steady_clock::now();

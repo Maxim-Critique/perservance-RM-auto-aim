@@ -1,6 +1,9 @@
 #include <opencv2/highgui.hpp>
 #include <eigen3/Eigen/Dense>
 #include "ArmorDetector.h"
+#if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
+#include "TongjiVisionDetector.h"
+#endif
 #include "Base.h"
 #include "math_tools.hpp"
 
@@ -8,6 +11,7 @@
 #include <string>
 #include <fstream>
 #include <chrono>
+#include <stdexcept>
 
 // ==================== 灯条检测 静态辅助函数 (来自 find_lights.cpp) ====================
 
@@ -527,10 +531,30 @@ void ArmorDetector::VisualizeResult(cv::Mat &src, const std::vector<Armor> &armo
 
 // ---- 一体化主接口 ----
 
-Armors ArmorDetector::Detect(Mat &img, int enemy_color) {
+Armors ArmorDetector::Detect(Mat &img, int enemy_color, int armor_mode) {
     using clock = std::chrono::steady_clock;
     const auto total_begin = clock::now();
     last_profile_ = Profile{};
+
+    if (tongji_detector_) {
+#if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
+        const auto armors = tongji_detector_->Detect(img, enemy_color, armor_mode);
+        const auto &profile = tongji_detector_->GetLastProfile();
+        // Keep the established telemetry columns meaningful for both
+        // backends: preprocessing, inference and postprocessing are exposed
+        // through the old light/armor/classification stage names.
+        last_profile_.find_light_ms = profile.preprocess_ms;
+        last_profile_.find_armor_ms = profile.postprocess_ms;
+        last_profile_.classify_ms = profile.inference_ms;
+        last_profile_.total_ms = profile.total_ms;
+        last_profile_.light_count = profile.raw_candidate_count;
+        last_profile_.armor_count = profile.accepted_count;
+        return armors;
+#else
+        throw std::logic_error(
+            "Tongji backend requested, but AUTO_AIM_TONGJI_VISION is disabled");
+#endif
+    }
 
     const auto light_begin = clock::now();
     LightBlobs light_blobs = FindLight(img, enemy_color);
@@ -576,6 +600,15 @@ Armors ArmorDetector::Detect(Mat &img, int enemy_color) {
 
 // ---- 构造函数 (合并 Tradition + NumberClassifier) ----
 
+void ArmorDetector::SetInputRgb(bool input_rgb)
+{
+#if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
+    if (tongji_detector_) tongji_detector_->SetInputRgb(input_rgb);
+#else
+    (void)input_rgb;
+#endif
+}
+
 ArmorDetector::ArmorDetector(
     const std::string &model_path, const std::string &label_path,
     const double classify_threshold, const int binary_threshold,
@@ -591,3 +624,21 @@ ArmorDetector::ArmorDetector(
         class_names_.push_back(line);
     }
 }
+
+ArmorDetector::ArmorDetector(const std::string &tongji_config_path, bool tongji_backend)
+{
+#if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
+    if (!tongji_backend) {
+        throw std::invalid_argument(
+            "The boolean ArmorDetector constructor is reserved for the Tongji backend");
+    }
+    tongji_detector_ = std::make_unique<TongjiVisionDetector>(tongji_config_path);
+#else
+    (void)tongji_config_path;
+    (void)tongji_backend;
+    throw std::invalid_argument(
+        "Tongji backend requested, but AUTO_AIM_TONGJI_VISION is disabled");
+#endif
+}
+
+ArmorDetector::~ArmorDetector() = default;

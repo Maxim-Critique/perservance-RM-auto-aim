@@ -1,0 +1,73 @@
+自瞄实机记录分析与修复记录
+日期：2026-12-04（分析记录）
+
+一、数据范围
+1. 实机测量数据/1204/auto_2026-12-04_16-14-11.txt
+2. 实机测量数据/1204/auto_2026-12-04_16-19-21.txt
+3. 实机测试照片/1204/video_20261204_162319.mp4
+
+录像与 TXT 不是同一次采集，因此不做时间戳、帧号或秒数对应。TXT 用于流程耗时定量分析；录像只用于现象层面的参考。
+
+二、TXT 流程耗时结论
+两份长记录均约 1419 个 action loop，持续约 58.8 s，实际循环频率约 24.1 Hz。
+
+16:14:11：
+- 相机 Query 平均 23.25 ms，95 分位 31.32 ms
+- Vision 总段平均 3.39 ms，95 分位 7.43 ms
+- 检测段平均 2.20 ms，95 分位 5.70 ms
+- 录制平均 1.32 ms，串口平均 1.15 ms，显示平均 13.08 ms
+- 完整检测 738/1419（52.0%）
+- EKF 预测 273/1419（19.2%）
+- 无完整模型 424/1419（29.9%）
+
+16:19:21：
+- 相机 Query 平均 22.72 ms，95 分位 31.25 ms
+- Vision 总段平均 4.17 ms，95 分位 9.78 ms
+- 检测段平均 2.67 ms，95 分位 5.92 ms
+- 录制平均 1.35 ms，串口平均 1.18 ms，显示平均 12.78 ms
+- 完整检测 875/1419（61.7%）
+- EKF 预测 329/1419（23.2%）
+- 无完整模型 220/1419（15.5%）
+
+完整检测的 FindLight 平均约 4.2--4.3 ms；大多数调用在灯条阶段就返回。FindArmor、数字提取、DNN、PnP、EKF 没有每帧持续执行，因此当前卡顿不能简单归因于 DNN forward。
+
+两份记录的完整检测间隔中位数约 43 ms，95 分位约 210 ms，最大约 224--225 ms，说明锁定状态下 redetect_period_s=0.20 基本生效。但两份记录分别出现约 23.0 s、30.6 s 的连续完整检测，说明锁定条件经常失效，程序退化为每帧完整检测。
+
+相机 captured_frames 与 queried_frames 基本同步，overwritten_frames 运行期间保持 11，未发现持续队列覆盖。日志实际相机输出约 24 FPS，和代码中 MV_CC_SetFrameRate(handle_,165) 的配置不一致，后续应单独确认相机触发、曝光、USB 或 SDK 实际帧率。
+
+三、原跟丢逻辑
+1. Backbone/src/AutoArmor.cpp:41-59：只有 aim_ptr 存在且 EKF observer 的 is_lost 为 false 才算 locked，否则每帧完整检测。
+2. AutoArmor.cpp:72-86：检测不到装甲板时不调用 Estimate()，因此 ArmorTarget::Resolve(empty) 的丢失分支不会被触发。
+3. AutoArmor.cpp:91-105：健康 observer 在没有新检测时最多预测 0.50 s。
+4. AutoArmor.cpp:108：预测超时后 model 为空，原代码直接 return false，但没有设置 safety_suppressed_。
+5. main.cpp:143-151 随后仍调用 State::Step()；State.h:16-25、62-79 会进入 HoldMain 并复用 last_dg_，最多继续输出上一条云台指令 500 ms。
+6. 因此原逻辑可能产生约 0.5 s 预测 + 0.5 s 旧指令保持，解释了目标向左离开后云台仍向右走一段距离。
+7. EKF 的 NIS 规则为 15 帧窗口中累计 7 次异常才 is_lost（ArmorEKF.cpp:276-287），并非检测为空立即丢失。
+
+四、原左侧偏置嫌疑
+Armor/src/ArmorPlanner.cpp:24-33 原来使用 left_distance <= right_distance，左右轨迹等距时固定选择 left_poly。最终发送的是 manage_yaw，而不是直接发送 target_yaw（ArmorPlanner.cpp:47-58，AutoArmor.cpp:258-276）。
+
+Transmit.compensate_yaw=0.4 度在 1 m 处约 7 mm，不能解释 30 cm 静态偏差；30 cm 级偏差仍需检查 camera-gimbal 坐标变换、选板索引以及 target_yaw/manage_yaw 差值。
+
+五、本次已完成的代码修改
+1. AutoArmor：无有效 model（包括预测超时）时设置 safety_suppressed_，并显示 NO VALID MODEL；主循环因此调用 State::Suppress()，不再进入旧指令保持。
+2. AutoArmor StageProfile：增加 aim_locked、observer_present、observer_lost、model_available、plan_valid、选板索引、target/manage/observed yaw、selection_offset、model_observation_error、safety_suppressed 等诊断字段。
+3. camera_profile：TXT 版本升级为 2，追加上述诊断字段和 state_mode，便于下一次实机测试直接判断跟丢原因。
+4. ArmorPlanner：左右轨迹等距时不再固定选左；比较轨迹在中心时刻与中心路径的距离，完全相同则使用中心路径。
+
+六、下一步验证计划
+1. 重新编译并确认 camera_profile_version=2 的列数与写入顺序。
+2. 实机做一次单板平移和大角度脱离测试，重点观察：model_available、safety_suppressed、state_mode、target_yaw_deg、manage_yaw_deg、selection_offset_m。
+3. 若跟丢后 state_mode 立即为 Lost 且 manage_yaw 不再继续沿旧方向变化，说明旧指令保持问题已切断。
+4. 若左偏仍存在，使用 TXT 中 target/manage/observed yaw 和选板索引区分规划器偏置与坐标变换偏差。
+5. 单独确认相机实际帧率，当前日志显示约 24 FPS。
+
+七、当前执行状态（2026-12-05）
+- 已完成安全抑制、诊断日志扩展、规划器左右等距去偏置三项修改。
+- 已通过 git diff --check、接口调用/参数数量、变量作用域和返回路径检查。
+- 当前 Windows 环境未安装 CMake、Ninja、G++、Clang 或 MSVC，因此尚未完成真实编译；应在 Ubuntu/虚拟机或实机开发环境执行 CMake 构建后再上传测试。
+
+八、可视化性能修改（2026-12-05）
+- 主相机仍使用原始分辨率做识别、标定和录像；仅在 imshow 前创建等比例缩小的 display_img，默认上限 960x720，不裁剪画面，因此视角大小不变。
+- 新增 Camera.display_max_width / display_max_height 配置。
+- 白底 Motion State 姿态窗口由 Camera.show_motion_state 控制，默认设为 0；不再执行白底 canvas 绘制、imshow 和 waitKey。

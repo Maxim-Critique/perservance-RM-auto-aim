@@ -26,11 +26,31 @@ Gimbal_Angle Planner::ComputeGimbalAngle() {
             int left_distance = std::abs(left_extremum - center);
             int right_distance = std::abs(right_extremum - center);
             
-            if (left_distance <= right_distance) {
+            if (left_distance < right_distance) {
                 return left_poly;
-            } else {
+            }
+            if (right_distance < left_distance) {
                 return right_poly;
             }
+
+            // Equal index distance used to be resolved with "<=", which
+            // permanently preferred the left trajectory.  Use the trajectory
+            // that stays closest to the center command; if both are equally
+            // good, return zero so ComputeGimbalAngle() uses the center path
+            // instead of introducing a deterministic left/right bias.
+            const double center_angle = path[center].angle;
+            const double left_error = std::abs(
+                EvalPolyAtT(left_poly, path[center].time).angle - center_angle);
+            const double right_error = std::abs(
+                EvalPolyAtT(right_poly, path[center].time).angle - center_angle);
+            constexpr double tie_epsilon = 1e-9;
+            if (left_error + tie_epsilon < right_error) {
+                return left_poly;
+            }
+            if (right_error + tie_epsilon < left_error) {
+                return right_poly;
+            }
+            return Eigen::VectorXd::Zero(6);
         }
         
         return !left_poly.isZero() ? left_poly : right_poly;

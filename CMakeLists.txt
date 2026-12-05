@@ -8,6 +8,16 @@ set(CMAKE_BUILD_TYPE Release CACHE STRING "Choose the type of build." FORCE)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# The Tongji backend is image recognition only: it supplies YOLO11/OpenVINO
+# detections and keypoints, while the current project keeps PnP/EKF/planning
+# and the electrical-control protocol.  Set this OFF only to build the legacy
+# detector on a host without OpenVINO.
+option(AUTO_AIM_TONGJI_VISION "Build the Tongji YOLO11 vision backend" ON)
+
+if(AUTO_AIM_TONGJI_VISION)
+    add_compile_definitions(AUTO_AIM_TONGJI_VISION_ENABLED=1)
+endif()
+
 # 在设置全局标志之前，先设置Release模式的优化级别
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -Wall")
 set(CMAKE_C_FLAGS_RELEASE "-O2")
@@ -22,6 +32,10 @@ find_package(Eigen3 REQUIRED)
 find_package(Ceres REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(fmt REQUIRED)
+if(AUTO_AIM_TONGJI_VISION)
+    find_package(OpenVINO REQUIRED COMPONENTS Runtime)
+    find_package(spdlog REQUIRED)
+endif()
 find_package(PkgConfig REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBUSB REQUIRED libusb-1.0)
@@ -55,6 +69,10 @@ include_directories(
     ${std_msgs_INCLUDE_DIRS}
 )
 
+if(AUTO_AIM_TONGJI_VISION)
+    include_directories(${CMAKE_SOURCE_DIR}/third_party/tongji)
+endif()
+
 # 设置库文件目录
 link_directories("/opt/MVS/lib")
 
@@ -70,6 +88,21 @@ file(GLOB_RECURSE commonSources CONFIGURE_DEPENDS
 list(FILTER commonSources EXCLUDE REGEX ".*/build/.*")
 # 从common中排除所有含main的文件，避免重复定义
 list(FILTER commonSources EXCLUDE REGEX ".*main\\.cpp$")
+
+if(NOT AUTO_AIM_TONGJI_VISION)
+    # ArmorDetector keeps the public overload for source compatibility, but
+    # the OpenVINO implementation itself must not enter a legacy-only build.
+    list(FILTER commonSources EXCLUDE REGEX ".*/TongjiVisionDetector\\.cpp$")
+endif()
+
+if(AUTO_AIM_TONGJI_VISION)
+    list(APPEND commonSources
+        "${CMAKE_SOURCE_DIR}/third_party/tongji/tasks/auto_aim/armor.cpp"
+        "${CMAKE_SOURCE_DIR}/third_party/tongji/tasks/auto_aim/yolos/yolo11.cpp"
+        "${CMAKE_SOURCE_DIR}/third_party/tongji/tools/img_tools.cpp"
+        "${CMAKE_SOURCE_DIR}/third_party/tongji/tools/logger.cpp"
+    )
+endif()
 
 # 实时运行程序 (live)
 add_executable(action
@@ -138,6 +171,15 @@ target_link_libraries(pnp_jump_test
     ${rosidl_runtime_c_LIBRARIES}
     ${rosidl_typesupport_interface_LIBRARIES}
 )
+
+if(AUTO_AIM_TONGJI_VISION)
+    target_link_libraries(action openvino::runtime)
+    target_link_libraries(review openvino::runtime)
+    target_link_libraries(pnp_jump_test openvino::runtime)
+    target_link_libraries(action spdlog::spdlog)
+    target_link_libraries(review spdlog::spdlog)
+    target_link_libraries(pnp_jump_test spdlog::spdlog)
+endif()
 
 # 设置Release模式的编译选项，使用-O2优化
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O2 -Wall")

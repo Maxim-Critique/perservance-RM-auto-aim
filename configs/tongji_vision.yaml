@@ -1,0 +1,17 @@
+# Vision-only Tongji YOLO11/OpenVINO configuration.
+# Paths are resolved relative to this file by TongjiVisionDetector.
+yolo_name: yolo11
+yolo11_model_path: ../third_party/tongji/assets/yolo11.xml
+device: CPU
+min_confidence: 0.8
+roi:
+  x: 0
+  y: 0
+  width: -1
+  height: -1
+use_roi: false
+threshold: 150
+inference_threads: 1
+# HikRobot::Query delivers RGB frames after Bayer conversion; YOLO11 expects
+# BGR input before its own RGB preprocessing step.
+input_rgb: true
