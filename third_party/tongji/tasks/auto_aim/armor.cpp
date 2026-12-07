@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <opencv2/opencv.hpp>
 
 namespace auto_aim
@@ -58,7 +59,7 @@ Armor::Armor(const Lightbar & left, const Lightbar & right)
 //神经网络构造函数
 Armor::Armor(
   int class_id, float confidence, const cv::Rect & box, std::vector<cv::Point2f> armor_keypoints)
-: class_id(class_id), confidence(confidence), box(box), points(armor_keypoints)
+: points(armor_keypoints), class_id(class_id), box(box), confidence(confidence)
 {
   center = (armor_keypoints[0] + armor_keypoints[1] + armor_keypoints[2] + armor_keypoints[3]) / 4;
   auto left_width = cv::norm(armor_keypoints[0] - armor_keypoints[3]);
@@ -84,7 +85,7 @@ Armor::Armor(
   ratio = max_length / max_width;
   // color = class_id == 0 ? Color::blue : Color::red;
 
-  if (class_id >= 0 && class_id < armor_properties.size()) {
+  if (class_id >= 0 && static_cast<std::size_t>(class_id) < armor_properties.size()) {
     auto [color, name, type] = armor_properties[class_id];
     this->color = color;
     this->name = name;
@@ -100,7 +101,7 @@ Armor::Armor(
 Armor::Armor(
   int class_id, float confidence, const cv::Rect & box, std::vector<cv::Point2f> armor_keypoints,
   cv::Point2f offset)
-: class_id(class_id), confidence(confidence), box(box), points(armor_keypoints)
+: points(armor_keypoints), class_id(class_id), box(box), confidence(confidence)
 {
   std::transform(
     armor_keypoints.begin(), armor_keypoints.end(), armor_keypoints.begin(),
@@ -132,7 +133,7 @@ Armor::Armor(
   ratio = max_length / max_width;
   // color = class_id == 0 ? Color::blue : Color::red;
 
-  if (class_id >= 0 && class_id < armor_properties.size()) {
+  if (class_id >= 0 && static_cast<std::size_t>(class_id) < armor_properties.size()) {
     auto [color, name, type] = armor_properties[class_id];
     this->color = color;
     this->name = name;
@@ -148,7 +149,7 @@ Armor::Armor(
 Armor::Armor(
   int color_id, int num_id, float confidence, const cv::Rect & box,
   std::vector<cv::Point2f> armor_keypoints)
-: confidence(confidence), box(box), points(armor_keypoints)
+: points(armor_keypoints), box(box), confidence(confidence)
 {
   center = (armor_keypoints[0] + armor_keypoints[1] + armor_keypoints[2] + armor_keypoints[3]) / 4;
   auto left_width = cv::norm(armor_keypoints[0] - armor_keypoints[3]);
@@ -183,7 +184,7 @@ Armor::Armor(
 Armor::Armor(
   int color_id, int num_id, float confidence, const cv::Rect & box,
   std::vector<cv::Point2f> armor_keypoints, cv::Point2f offset)
-: confidence(confidence), box(box), points(armor_keypoints)
+: points(armor_keypoints), box(box), confidence(confidence)
 {
   std::transform(
     armor_keypoints.begin(), armor_keypoints.end(), armor_keypoints.begin(),

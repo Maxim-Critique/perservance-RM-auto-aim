@@ -1,7 +1,8 @@
 #ifndef _SERIAL_PORT_H
 #define _SERIAL_PORT_H
 #pragma once
-
+#include <thread>
+#include <atomic>
 #include <iostream>
 #include <opencv2/opencv.hpp>
 #include "Base.h"

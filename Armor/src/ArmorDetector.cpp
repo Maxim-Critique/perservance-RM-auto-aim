@@ -613,7 +613,7 @@ ArmorDetector::ArmorDetector(
     const std::string &model_path, const std::string &label_path,
     const double classify_threshold, const int binary_threshold,
     const std::vector<std::string> &ignore_classes)
-    : ignore_classes_(ignore_classes), classify_threshold_(classify_threshold), threshold_(binary_threshold) {
+    : threshold_(binary_threshold), ignore_classes_(ignore_classes), classify_threshold_(classify_threshold) {
     enemy_color_ = 0;
     net_ = cv::dnn::readNetFromONNX(model_path);
 
