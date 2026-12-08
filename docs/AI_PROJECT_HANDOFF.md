@@ -1,0 +1,216 @@
+# 自瞄项目持续维护参考
+
+> 文档用途：给后续 AI 和开发者提供可持续读取的项目上下文、已完成修改、验证证据和下一步优化路线。
+>
+> 最近整理：2026-12-08。若代码提交、配置或实机结论发生变化，先更新本文件再继续交接。
+
+## 基线
+
+- 项目目录：`D:/robot/main_work/sentry_04fcc30`
+- 分支：`sentry-pnp-jump-test-upload`
+- 当前提交：`4cf3a8d fix: resolve C++ build errors and warnings`
+- 上游：`userfork/sentry-pnp-jump-test-upload`
+- 代码基线此前已通过 `git diff --check`，并已上传到对应分支；本次新增的 `docs/AI_CONTINUATION_PROMPT.txt` 和本文件目前是工作区新增文档，尚未提交。
+- 用户已在 Ubuntu 环境完成一次 CMake 编译，`pnp_jump_test` 和 `action` 均出现构建完成信息。
+- Windows 主机用于编辑和版本管理，Ubuntu/实机用于依赖环境编译、运行和运动效果验证。
+
+虚拟机文件清理属于主机空间管理，不属于代码基线。旧的 `D:\robot\VMware 17.0` 虚拟机文件已删除，保留的备份目录是 `D:\robot\Ubuntu-22.04-RoboMaster-backup-20261029`。
+
+## 实机记录和问题定位
+
+### 数据对应关系
+
+`1204` 目录中的 TXT 与录像不是同一次采集。TXT 只用于流程耗时定量分析，录像只用于观察目标平移、脱锁和左侧偏置现象。不能根据录像时间去索引 TXT 帧。
+
+### TXT 耗时摘要
+
+两份长记录各约 1419 个 action loop，持续约 58.8 秒，实际循环频率约 24.1 Hz。
+
+| 记录 | 相机 Query 平均值 | Vision 平均值 | 检测段平均值 | 录制 | 串口 | 显示 | 完整检测 | EKF 预测 | 无完整模型 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16:14:11 | 23.25 ms | 3.39 ms | 2.20 ms | 1.32 ms | 1.15 ms | 13.08 ms | 52.0% | 19.2% | 29.9% |
+| 16:19:21 | 22.72 ms | 4.17 ms | 2.67 ms | 1.35 ms | 1.18 ms | 12.78 ms | 61.7% | 23.2% | 15.5% |
+
+完整检测间隔中位数约 43 ms，95 分位约 210 ms，最大约 224 至 225 ms。两份记录还出现约 23.0 秒和 30.6 秒的连续完整检测，说明锁定条件经常失效并退化为逐帧完整检测。相机捕获和查询基本同步，`overwritten_frames` 运行期间为 11。日志显示实际相机输出约 24 FPS，和代码中的 165 FPS 配置不一致，需要单独确认触发、曝光、USB 和 SDK 设置。
+
+### 原跟丢原因
+
+旧流程在没有检测到装甲板时没有调用完整的目标丢失处理。健康的 EKF 最多预测 0.50 秒，状态机随后还能保持旧控制命令约 0.50 秒。EKF 的 NIS 规则也需要 15 帧窗口中累计 7 次异常才判失效。这种组合会造成目标向左离开后云台继续沿旧方向运动。
+
+旧规划器在左右轨迹等距时固定选择左侧轨迹，形成了用户观察到的左侧倾向。`compensate_yaw=0.4` 度在 1 m 距离只对应约 7 mm，不能解释 30 cm 级稳态偏移。
+
+## 已完成的代码修改
+
+### ArmorTarget、ArmorEKF、ArmorPlanner、ArmorPredictor
+
+- 使用检测序号到模型装甲板序号的映射进行 EKF 更新。
+- 初始化每帧匹配评分，避免复用上一帧残留值。
+- NIS 使用更新前协方差和对应残差维度的 95% 卡方阈值。
+- 新建跟踪器时首帧时间间隔置零。
+- 模型保存当前真实观测对应的装甲板序号。
+- 规划器优先选择真实观测支持的模型装甲板，保留 `legacy-nearest` 作为 A/B 对照。
+- 处理 yaw 跨越正负 pi 的连续展开。
+- 输出 `plate`、`matched`、`legacy`、`legacy offset` 和 `model-observation` 诊断。
+- 左右轨迹等距时使用中心轨迹，消除固定选左的规则。
+
+### ArmorSolver 和测试程序
+
+- PnP 连续性候选带使用 `PnP.yaw_error_band_px` 配置。
+- `pnp_jump_test` 增加 `--pnp-band` 和 `--legacy-nearest`。
+- 测试程序只读取相机和计算识别、PnP、EKF、规划结果，不发送云台控制。
+
+### AutoArmor、State 和主循环
+
+- 无有效模型、预测超时、非有限规划状态或跟踪失效时设置安全抑制，并清零视觉控制命令。
+- 丢失或保持期间的开火位强制清零。
+- 弹道无解使用有限的视线角备用值，但保持不可发射状态。
+- 使用正确的 `chrono` 秒数计算帧间隔，恢复 `m_aim_id` 更新，并限制单帧送入 EKF 的装甲板数量。
+- 加入阶段耗时和模型一致性诊断。
+- 目标类型判断由时间周期改为 6 帧周期。每轮前 2 帧完整识别，后 4 帧复用模型预测。观测失败、脱锁、模式切换和模型不一致会清零相位。
+- 脱锁时记录最近水平运动方向，沿反方向慢速搜索。搜索默认 10 度/秒、10 度范围，搜索输出 `found=2`、`fire=0`。重新识别后清除旧运动增量，避免把云台搜索运动当成目标运动。
+- `State` 增加 `LostSearch` 状态，防止搜索命令被旧的安全保持逻辑覆盖。
+
+### 可视化、性能和开火模拟
+
+- 主相机使用原始图像完成识别、标定和录像，只在 `imshow` 前按比例缩小显示图像。
+- `Camera.display_max_width` 和 `Camera.display_max_height` 默认是 960x720，视角和宽高比保持不变。
+- `Camera.show_motion_state=0` 时不创建白底姿态窗口，也不调用它的绘制和显示路径。
+- `Transmit.fire_simulation=true` 时，窗口显示当前帧是否满足开火条件。`field:1` 只是模拟字段，`tx_fire` 仍受 `Transmit.enable_fire=false` 控制。
+
+### Tongji 视觉识别融合
+
+只引入 Tongji 分支的图像识别部分：
+
+- YOLO11/OpenVINO 运行时。
+- 640x640 letterbox、NMS、类别置信度过滤和四角点输出。
+- HikRobot RGB 到模型输入的转换。
+- Tongji 点序转换为当前 PnP 的 `BL, TL, TR, BR` 顺序。
+- `text.yaml` 的 `Algorithm.backend` 选择 `tongji` 或 `legacy`。
+- `configs/tongji_vision.yaml` 保存模型路径、设备、置信度和 ROI 配置。
+
+当前项目继续使用原有 PnP、EKF、规划、串口和底盘/云台接口。Tongji 目录中的 Tracker、Target、EKF、Solver、Planner 没有接入主流程。
+
+### 编译和头文件修复
+
+- `io/include/SerialPort.h` 补充 `<thread>` 和 `<atomic>`，修复 `std::thread` 类型缺失。
+- 同济 `Armor` 的四个构造函数按成员声明顺序初始化，消除 `-Wreorder`。
+- `class_id` 与 `armor_properties.size()` 比较前转换为 `std::size_t`，保留负数检查，消除 `-Wsign-compare`。
+- `ArmorDetector` 的构造函数按成员声明顺序初始化。
+
+## 重要入口和配置
+
+| 目的 | 文件 |
+|---|---|
+| 主视觉和控制循环 | `Backbone/src/main.cpp` |
+| 跟踪、预测、脱锁搜索、开火模拟 | `Backbone/src/AutoArmor.cpp`、`Backbone/include/AutoArmor.h` |
+| 状态机和 LostSearch | `Backbone/include/State.h` |
+| PnP、EKF、规划 | `Armor/src/ArmorSolver.cpp`、`Armor/src/ArmorEKF.cpp`、`Armor/src/ArmorPlanner.cpp`、`Armor/src/ArmorTarget.cpp` |
+| Tongji 接口 | `Armor/src/TongjiVisionDetector.cpp`、`Armor/include/TongjiVisionDetector.h` |
+| 串口协议 | `io/src/SerialPort.cpp`、`io/include/SerialPort.h` |
+| 性能记录 | `tools/camera_profile.cpp`、`tools/camera_profile.hpp` |
+| 运行配置 | `text.yaml`、`configs/tongji_vision.yaml` |
+| 构建开关 | `CMakeLists.txt` |
+| 实机实验步骤 | `Test/全自动自瞄实验步骤.txt` |
+
+当前默认值如下：
+
+```yaml
+Algorithm.backend: tongji
+Track.redetect_cycle_frames: 6
+Track.redetect_active_frames: 2
+Track.max_prediction_hold_s: 0.50
+Track.lost_search_span_deg: 10.0
+Track.lost_search_speed_deg_s: 10.0
+Camera.display_max_width: 960
+Camera.display_max_height: 720
+Camera.show_motion_state: 0
+PnP.yaw_error_band_px: 0.3
+Planer.prefer_tracked_armor: true
+Transmit.enable_fire: false
+Transmit.fire_simulation: true
+```
+
+## 实机验证顺序
+
+在 Ubuntu 环境执行：
+
+```bash
+cd ~/auto-aim
+source /opt/ros/humble/setup.bash
+cmake -S . -B build
+cmake --build build --target pnp_jump_test -j2
+cmake --build build --target action -j2
+```
+
+先运行 `pnp_jump_test` 做无控制验证，再在禁用发射机构、底盘架空或安全测试区运行 `action`。首次 action 测试保持 `Transmit.enable_fire=false`。
+
+下一次实机记录重点查看 `logs/camera_profile/*.txt` 中的：
+
+- `tracking_frame_phase` 是否按 0、1、2、3、4、5 循环。
+- `detection_ran` 是否主要出现在相位 0、1。
+- `prediction_only` 是否主要出现在相位 2 至 5。
+- `observer_lost`、`model_available`、`safety_suppressed` 和 `state_mode` 的时间关系。
+- `lost_search_active`、`lost_search_direction`、`lost_search_yaw_deg` 是否与脱锁前目标方向相反，且搜索偏移不超过 10 度。
+- `target_yaw_deg`、`manage_yaw_deg`、`observed_yaw_deg` 的差值是否符合正常提前量。
+- `model_observation_error_m` 是否在稳定静态目标上回到约 0.05 m 以下。
+- `camera_query_ms`、`display_ms`、实际捕获 FPS 和 `overwritten_frames`。
+
+## 版本同步和交接命令
+
+新增或修改参考文档后，先检查状态和空白字符，再按项目约定提交；不要用清理命令覆盖用户已有改动：
+
+```bash
+git status --short
+git diff --check
+git add docs/AI_CONTINUATION_PROMPT.txt docs/AI_PROJECT_HANDOFF.md
+git commit -m "docs: add AI continuation handoff"
+git push origin HEAD
+```
+
+如果没有明确要求上传，只完成文件整理和本地验证，不自动执行 `commit` 或 `push`。提交后把“基线提交”更新为新的短哈希，并在交接记录中写明验证范围。
+
+## 后续优化思路
+
+### P0 实机闭环验证
+
+1. 用固定底盘和单板水平平移验证 6 帧周期，统计完整检测在每个相位的分布。
+2. 让装甲板从左向右移出视野，确认脱锁后云台沿反方向搜索，角度达到 10 度后停止扩大。
+3. 让目标重新进入视野，确认状态回到 `MainTrack`，搜索命令停止，旧运动方向不会污染新方向估计。
+4. 在静态 1 m、2 m 和左右 20 度、45 度位置记录 `model-observation` 与 `plan-LOS`，区分检测匹配、规划预测和外参误差。
+
+### P1 运行稳定性和安全模式
+
+1. 增加无底盘视觉调试模式。当前主程序会创建 `/dev/ttyACM0` 串口，缺少底盘时串口线程仍会运行并可能在超时后退出。视觉回放和 pnp_jump_test 应能独立运行。
+2. 让安全抑制、丢失保持、脱锁搜索和真实开火位继续保持独立状态，增加单元测试覆盖 `fire=0` 和 `found=0/2` 的边界。
+3. 将串口设备路径、是否启用串口和是否发送控制从运行配置读取，减少无硬件测试时的手工改代码。
+
+### P1 性能和帧率
+
+1. 解释代码配置 165 FPS 与日志约 24 FPS 的差异，检查相机触发模式、曝光时间、USB 带宽、SDK 帧率设置和查询队列。
+2. 以 camera profile 的 `display_ms` 为依据比较关闭显示、缩放显示和完整显示的循环频率，确认缩放窗口确实降低显示成本。
+3. 评估 Tongji OpenVINO 推理线程数、输入尺寸和 ROI。任何 ROI 优化都要同时检查目标脱锁时的召回率。
+4. 检查主相机和 USB 辅助相机在脱锁期间是否重复做完整识别，避免两个后端同时抢占 CPU。
+
+### P2 识别、预测和规划质量
+
+1. 对 6 帧周期做可配置参数实验。目标快速运动、远距离小目标和遮挡场景可能需要更短周期或临时恢复完整检测。
+2. 对 `max_prediction_hold_s`、搜索速度和搜索范围做矩阵测试，使用丢失后重捕获时间和错误搜索距离作为指标。
+3. 继续检查 Tongji 38 类类别表与现有 `ArmorName` 映射，特别是英雄、哨兵、前哨和 base 的大小类型。
+4. 将相机外参、云台反馈零点、角度符号和弹道提前量分别记录，避免用 `compensate_yaw` 掩盖机械或坐标问题。
+
+### P2 工程质量
+
+1. 为 frame-cycle、LostSearchDirection、Armor 构造函数和 fire simulation 增加不依赖相机的测试。
+2. 在 Ubuntu CI 中执行 `git diff --check`、CMake configure、`pnp_jump_test` 编译和 `action` 编译。
+3. 逐步将头文件使用的标准库类型改为直接包含对应标准库头，减少依赖传递包含导致的跨环境编译差异。
+4. 每次实机测试保存 commit、`text.yaml`、`configs/tongji_vision.yaml`、camera profile 和终端日志，确保 TXT 与录像是否同次采集有明确标记。
+
+## 维护规则
+
+- 修改前先检查当前分支和工作区状态。
+- 代码修改后先做静态检查和 `git diff --check`，再在 Ubuntu 构建。
+- 实机结论必须标记为静态检查、编译通过、虚拟机运行或真实底盘测试。
+- 记录中出现的录像、TXT、提交和配置必须注明来源与是否同一次采集。
+- 代码、实验记录和运行配置保持同一提交，方便后续 AI 按 commit 复现。
+- 每次新增结论标注证据级别：`静态检查`、`Ubuntu 编译`、`虚拟机运行`、`真实底盘测试` 或 `待实测`。
+- 实机数据必须同时保存 commit、配置、camera profile、终端日志，并明确 TXT 与录像是否同次采集。

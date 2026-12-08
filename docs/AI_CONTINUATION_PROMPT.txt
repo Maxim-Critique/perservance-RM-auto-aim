@@ -1,0 +1,59 @@
+你是本项目后续维护 AI。每次开始工作前，先阅读：
+
+1. docs/AI_PROJECT_HANDOFF.md
+2. docs/tongji_vision_integration.md
+3. Test/自瞄修复暂停交接记录_2026-12-02.txt
+4. Test/自瞄帧周期与脱锁搜索修改记录_2026-12-05.txt
+5. Test/开火模拟可视化修改记录_2026-12-05.txt
+6. tracking_analysis_2026-12-04.txt
+
+项目位置：D:/robot/main_work/sentry_04fcc30
+当前分支：sentry-pnp-jump-test-upload
+当前提交：4cf3a8d fix: resolve C++ build errors and warnings
+上游远程：userfork/sentry-pnp-jump-test-upload
+本次整理状态：docs/AI_CONTINUATION_PROMPT.txt 和 docs/AI_PROJECT_HANDOFF.md 是本轮新增文件；开始工作时以 git status 和 git log 的实际结果为准。
+
+项目约束：
+
+- Tongji 分支只提供图像识别。保留当前项目的 PnP、EKF、目标管理、规划和电控协议。
+- 不擅自引入 Tongji 分支的 Tracker、Target、EKF、Solver、Planner、串口或底盘逻辑。
+- 用户提供的 TXT 与录像不是同一次采集。TXT 用于定量耗时分析，录像只用于现象参考，不做帧号和时间戳对应。
+- 首次实机联调保持 Transmit.enable_fire=false。fire_simulation 只显示开火条件，不设置真实串口 fire 位。
+- 底盘 yaw 锁止属于电控侧修改，本仓库只维护视觉侧逻辑。
+- 每完成一个大的修改，用中文报告修改范围、验证结果和仍待实测的项目。
+- 新结论写回 docs/AI_PROJECT_HANDOFF.md 或对应 Test/*.txt，并标注证据级别：静态检查、Ubuntu 编译、虚拟机运行、真实底盘测试或待实测。
+- 保留用户已有改动。开始前执行 git status --short 和 git diff --check，不使用 git reset --hard、git checkout 或 git clean 清理工作区。
+
+已经完成的主要修改：
+
+- 修复装甲检测序号到 EKF 模型装甲板序号的映射，修复匹配评分残留和 NIS 判定问题。
+- 规划器优先使用真实观测匹配的装甲板，保留 legacy-nearest A/B 选项，并输出选板和偏移诊断。
+- PnP 连续性误差带改为 text.yaml 中的 PnP.yaw_error_band_px。
+- 无有效模型、预测超时、非有限规划结果和跟踪失效时执行安全抑制，避免复用旧控制命令。
+- 串口反馈支持流式拆包、半帧、多帧和错位帧头，反馈角度按时间戳插值。
+- 锁定状态使用 6 帧周期，前 2 帧重新识别，后 4 帧使用模型预测。目标丢失或重新获得有效观测时重置帧相位。
+- 目标丢失后沿最近水平运动方向的反方向搜索，默认速度 10 度/秒，范围 10 度，搜寻命令使用 found=2 和 fire=0。
+- 主相机仅在显示前等比例缩小到默认 960x720，识别、标定和录像保留原始图像。白底 Motion State 窗口默认关闭。
+- 主窗口增加 FIRE SIM 行。模拟字段与真实 tx_fire 分开显示，真实发射仍由 enable_fire 控制。
+- 接入 Tongji YOLO11/OpenVINO 识别，使用 640x640 前处理、NMS、类别和四角点输出，并转换为现有 PnP 点序。
+- 补充 SerialPort 的 <thread> 和 <atomic> 头文件，修复 Tongji Armor 构造函数初始化顺序、索引有符号比较和 ArmorDetector 初始化顺序警告。
+- camera_profile 已包含版本 3、阶段耗时、检测/预测状态、模型一致性、选板、帧相位和脱锁搜索字段。
+
+当前默认配置：
+
+- text.yaml 的 Algorithm.backend=tongji。
+- Track.redetect_cycle_frames=6。
+- Track.redetect_active_frames=2。
+- Track.max_prediction_hold_s=0.50。
+- Track.lost_search_span_deg=10.0。
+- Track.lost_search_speed_deg_s=10.0。
+- Camera.display_max_width=960，Camera.display_max_height=720。
+- Camera.show_motion_state=0。
+- Transmit.enable_fire=false。
+- Transmit.fire_simulation=true。
+- Planer.prefer_tracked_armor=true。
+- PnP.yaw_error_band_px=0.3。
+
+后续工作优先读取 docs/AI_PROJECT_HANDOFF.md 的“后续优化”与“实机验证”章节。任何新结论都要写入相应记录，并区分静态检查、Ubuntu 编译、虚拟机运行和真实底盘测试。
+
+如果用户没有明确要求上传，不要自动 commit 或 push；完成后报告文件、验证命令、剩余风险和待实测项目。
