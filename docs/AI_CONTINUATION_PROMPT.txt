@@ -36,18 +36,20 @@
 - 主相机仅在显示前等比例缩小到默认 960x720，识别、标定和录像保留原始图像。白底 Motion State 窗口默认关闭。
 - 主窗口增加 FIRE SIM 行。模拟字段与真实 tx_fire 分开显示，真实发射仍由 enable_fire 控制。
 - 接入 Tongji YOLO11/OpenVINO 识别，使用 640x640 前处理、NMS、类别和四角点输出，并转换为现有 PnP 点序。
+- 按 `Kisketch/rm_vision_aim` 主线替换默认图像检测层：导入 TinyOnnxMlp、SIMD 灯条/角点处理、ROI/fallback 和 peer MLP，通过 `PeerVisionDetector` 转换为现有 `Armor` 接口；保留当前 PnP、EKF、规划和电控链路。
 - 补充 SerialPort 的 <thread> 和 <atomic> 头文件，修复 Tongji Armor 构造函数初始化顺序、索引有符号比较和 ArmorDetector 初始化顺序警告。
 - camera_profile 已包含版本 3、阶段耗时、检测/预测状态、模型一致性、选板、帧相位和脱锁搜索字段。
 
 当前默认配置：
 
-- text.yaml 的 Algorithm.backend=tongji。
+- text.yaml 的 Algorithm.backend=peer，配置为 configs/peer_vision.yaml；tongji/legacy 仍可回退。
 - Track.redetect_cycle_frames=6。
 - Track.redetect_active_frames=2。
 - Track.max_prediction_hold_s=0.50。
 - Track.lost_search_span_deg=10.0。
 - Track.lost_search_speed_deg_s=10.0。
 - Camera.display_max_width=960，Camera.display_max_height=720。
+- USBCamera.enabled=false；两路侧面 USB 相机暂时不打开，也不创建对应的采集和推理线程。
 - Camera.show_motion_state=0。
 - Transmit.enable_fire=false。
 - Transmit.fire_simulation=true。
@@ -55,5 +57,13 @@
 - PnP.yaw_error_band_px=0.3。
 
 后续工作优先读取 docs/AI_PROJECT_HANDOFF.md 的“后续优化”与“实机验证”章节。任何新结论都要写入相应记录，并区分静态检查、Ubuntu 编译、虚拟机运行和真实底盘测试。
+
+当前速度优化结论（真实测量数据 1209，待代码变更后的实机复测）：
+
+- 主循环约 14.7–18.5 Hz，而主相机捕获约 165 FPS；约 89–91% 的捕获帧被最新帧策略覆盖，采集不是主要瓶颈。
+- 主视觉完整检测约 65–70 ms（P95 约 82–86 ms），Tongji/OpenVINO 模型推理和分类是当前首要耗时来源；PnP、EKF 和规划通常小于 2 ms。
+- 显示阶段 P95 约 48–55 ms，关闭显示后再比较，才能确认实际控制循环上限。
+- 两路侧面 USB 相机会各自启动一个异步 ArmorDetector；启用时会与主视觉后端争用 CPU。因此当前先由 `text.yaml` 的 `USBCamera.enabled=false` 禁用，修复后改为 `true` 并单独做召回率/耗时 A/B 测试。
+- 优化顺序：先关闭侧面相机并关闭显示建立基线，再测试 OpenVINO `inference_threads`、输入尺寸/ROI 和 6 帧检测周期；每一步都要同时检查检测召回率、丢失重捕获时间和控制稳定性。
 
 如果用户没有明确要求上传，不要自动 commit 或 push；完成后报告文件、验证命令、剩余风险和待实测项目。

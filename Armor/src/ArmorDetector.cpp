@@ -4,6 +4,7 @@
 #if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
 #include "TongjiVisionDetector.h"
 #endif
+#include "PeerVisionDetector.h"
 #include "Base.h"
 #include "math_tools.hpp"
 
@@ -556,6 +557,18 @@ Armors ArmorDetector::Detect(Mat &img, int enemy_color, int armor_mode) {
 #endif
     }
 
+    if (peer_detector_) {
+        const auto armors = peer_detector_->Detect(img, enemy_color, armor_mode);
+        const auto &profile = peer_detector_->GetLastProfile();
+        // The imported detector has one fused hot path rather than the old
+        // light/pair/classify stages.  Keep the fused timing in total_ms and
+        // leave the legacy stage columns at zero instead of mislabelling it.
+        last_profile_.total_ms = profile.total_ms;
+        last_profile_.light_count = profile.light_count;
+        last_profile_.armor_count = profile.accepted_count;
+        return armors;
+    }
+
     const auto light_begin = clock::now();
     LightBlobs light_blobs = FindLight(img, enemy_color);
     last_profile_.find_light_ms = std::chrono::duration<double, std::milli>(
@@ -607,6 +620,12 @@ void ArmorDetector::SetInputRgb(bool input_rgb)
 #else
     (void)input_rgb;
 #endif
+    if (peer_detector_) peer_detector_->SetInputRgb(input_rgb);
+}
+
+void ArmorDetector::ResetState()
+{
+    if (peer_detector_) peer_detector_->ResetState();
 }
 
 ArmorDetector::ArmorDetector(
@@ -639,6 +658,16 @@ ArmorDetector::ArmorDetector(const std::string &tongji_config_path, bool tongji_
     throw std::invalid_argument(
         "Tongji backend requested, but AUTO_AIM_TONGJI_VISION is disabled");
 #endif
+}
+
+ArmorDetector::ArmorDetector(const std::string &peer_config_path,
+                             const std::string &backend_name)
+{
+    if (backend_name != "peer") {
+        throw std::invalid_argument(
+            "The string ArmorDetector constructor is reserved for the peer backend");
+    }
+    peer_detector_ = std::make_unique<PeerVisionDetector>(peer_config_path);
 }
 
 ArmorDetector::~ArmorDetector() = default;

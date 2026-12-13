@@ -58,6 +58,18 @@ Perceptron::Perceptron(
         // Bayer conversion used by the primary camera.
         detector1_->SetInputRgb(false);
         detector2_->SetInputRgb(false);
+    } else if (backend == "peer") {
+        std::filesystem::path peer_config = algorithm["config"].as<std::string>();
+        if (peer_config.is_relative()) {
+            peer_config = std::filesystem::path(config_path).parent_path() / peer_config;
+        }
+        const auto peer_path = std::filesystem::weakly_canonical(peer_config).string();
+        detector1_ = std::make_unique<ArmorDetector>(peer_path, backend);
+        detector2_ = std::make_unique<ArmorDetector>(peer_path, backend);
+        // OpenCV VideoCapture delivers BGR frames, which is also the peer
+        // detector's native input format.
+        detector1_->SetInputRgb(false);
+        detector2_->SetInputRgb(false);
     } else if (backend == "legacy") {
         detector1_ = std::make_unique<ArmorDetector>(
             "../model/usb.onnx", "../model/label.txt", 0.7, 100,

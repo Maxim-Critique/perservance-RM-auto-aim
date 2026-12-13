@@ -54,6 +54,12 @@ int main()
     auto exposure_armor = yaml["Camera"]["exposure_armor"].as<double>();
     auto exposure_buff = yaml["Camera"]["exposure_buff"].as<double>();
     auto show = yaml["Camera"]["show"].as<int>();
+    // The auxiliary USB cameras are optional.  Keep them disabled by default
+    // while the two side cameras are being repaired; this also avoids opening
+    // unavailable /dev/video devices and starting two extra inference threads.
+    const auto usb_enabled_node = yaml["USBCamera"]["enabled"];
+    const bool usb_camera_enabled = usb_enabled_node
+        ? usb_enabled_node.as<bool>() : false;
     const auto display_width_node = yaml["Camera"]["display_max_width"];
     const auto display_height_node = yaml["Camera"]["display_max_height"];
     int display_max_width = display_width_node
@@ -68,8 +74,12 @@ int main()
     std::unique_ptr<io::ROS2>ros2_ = std::make_unique<io::ROS2>();
     std::unique_ptr<AutoArmor> armor_ = std::make_unique<AutoArmor>();
     std::unique_ptr<AutoBuff> buff_ = std::make_unique<AutoBuff>();
-    std::unique_ptr<io::USBCamera> usb_camera0 = std::make_unique<io::USBCamera>("video0", YamlPath);
-    std::unique_ptr<io::USBCamera> usb_camera2 = std::make_unique<io::USBCamera>("video2", YamlPath);
+    std::unique_ptr<io::USBCamera> usb_camera0;
+    std::unique_ptr<io::USBCamera> usb_camera2;
+    if (usb_camera_enabled) {
+        usb_camera0 = std::make_unique<io::USBCamera>("video0", YamlPath);
+        usb_camera2 = std::make_unique<io::USBCamera>("video2", YamlPath);
+    }
     std::unique_ptr<Omniperception::Perceptron> perceptron; 
     Mat img;time_point t;Data_Save ds;Data_Get dg;
     int last_mode = -1;
@@ -153,9 +163,13 @@ int main()
             frame_stage_profile = armor_->LastStageProfile();
             frame_safety_suppressed = armor_->SafetySuppressed();
             frame_lost_search = armor_->LostSearchActive();
-            if(!perceptron) perceptron = std::make_unique<Omniperception::Perceptron>(usb_camera0.get(), usb_camera2.get(), ds.color, YamlPath);
+            if (usb_camera_enabled && !perceptron) {
+                perceptron = std::make_unique<Omniperception::Perceptron>(
+                    usb_camera0.get(), usb_camera2.get(), ds.color, YamlPath);
+            }
             auto& state = AimStateMachine::Instance();
-            if(!frame_safety_suppressed && state.NeedPerceptron(dg)){
+            if (usb_camera_enabled && perceptron &&
+                !frame_safety_suppressed && state.NeedPerceptron(dg)) {
                 auto list = perceptron->GetDetectionQueue();
                 if(!list.empty()) dg.Vision2Control((tools::R2D(_std_radian(ds.camera_yaw_angle+ list[0].delta_yaw)))*1e4,tools::R2D(list[0].delta_pitch)*1e4,0,2,0);
                 ros2_->publish(ds.go_back);
@@ -165,7 +179,7 @@ int main()
             else if(frame_safety_suppressed) state.Suppress(dg);
             else state.Step(t, dg);
             frame_state_mode = state.ModeName();
-            perceptron->SetActive(state.UsbActive());
+            if (perceptron) perceptron->SetActive(state.UsbActive());
         }else{
             if(ds.armor_or_buff != last_mode) camera_->SetExposure(exposure_buff);
             ros2_->publish(ds.go_back);

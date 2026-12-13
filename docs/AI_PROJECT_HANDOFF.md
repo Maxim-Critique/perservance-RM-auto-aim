@@ -2,7 +2,7 @@
 
 > 文档用途：给后续 AI 和开发者提供可持续读取的项目上下文、已完成修改、验证证据和下一步优化路线。
 >
-> 最近整理：2026-12-08。若代码提交、配置或实机结论发生变化，先更新本文件再继续交接。
+> 最近整理：2026-12-13。若代码提交、配置或实机结论发生变化，先更新本文件再继续交接。
 
 ## 基线
 
@@ -85,10 +85,27 @@
 - 640x640 letterbox、NMS、类别置信度过滤和四角点输出。
 - HikRobot RGB 到模型输入的转换。
 - Tongji 点序转换为当前 PnP 的 `BL, TL, TR, BR` 顺序。
-- `text.yaml` 的 `Algorithm.backend` 选择 `tongji` 或 `legacy`。
+- `text.yaml` 的 `Algorithm.backend` 选择 `peer`、`tongji` 或 `legacy`。
 - `configs/tongji_vision.yaml` 保存模型路径、设备、置信度和 ROI 配置。
 
 当前项目继续使用原有 PnP、EKF、规划、串口和底盘/云台接口。Tongji 目录中的 Tracker、Target、EKF、Solver、Planner 没有接入主流程。
+
+### 同伴仓库视觉处理替换
+
+已按 `Kisketch/rm_vision_aim` 的最新主线导入纯 C++ 视觉检测部分，并通过
+`PeerVisionDetector` 接到现有 `ArmorDetector` 接口：
+
+- 导入 `TinyOnnxMlp`、SIMD 通道差分、灯条匹配、角点细化、ROI/fallback 和数字分类实现。
+- 导入 peer 的 `DetectorConfig`/OpenCV FileStorage 配置加载器、面积缩放实现和 `mlp.onnx` 模型。
+- 保持当前项目的颜色约定、`BL, TL, TR, BR` 点序、装甲类型和 `Armor` 数据结构。
+- 主相机 RGB 输入在适配层转换为 peer 检测器所需的 BGR；USB 相机仍按 BGR 直接输入。
+- 保留当前 PnP、EKF、目标管理、规划、串口和安全状态机；peer 仓库的独立 Tracker/Pose 不直接替换控制链路。
+- 正常模式继续排除 `negative/outpost/base`，模式 3 只接受 `outpost`。
+
+当前 `text.yaml` 默认 `Algorithm.backend=peer`，配置为 `configs/peer_vision.yaml`；`tongji` 和
+`legacy` 仍可通过配置回退。该替换目前只有静态接口检查，必须在 Ubuntu 依赖环境编译并用 1209
+同类数据和真实相机复测召回率、延迟、丢失重捕获和 PnP 稳定性。Peer 后端把完整检测耗时写入
+`detector_total_ms`，旧的灯条/匹配/分类分项暂不伪造填值。
 
 ### 编译和头文件修复
 
@@ -106,6 +123,8 @@
 | 状态机和 LostSearch | `Backbone/include/State.h` |
 | PnP、EKF、规划 | `Armor/src/ArmorSolver.cpp`、`Armor/src/ArmorEKF.cpp`、`Armor/src/ArmorPlanner.cpp`、`Armor/src/ArmorTarget.cpp` |
 | Tongji 接口 | `Armor/src/TongjiVisionDetector.cpp`、`Armor/include/TongjiVisionDetector.h` |
+| Peer 检测适配 | `Armor/src/PeerVisionDetector.cpp`、`Armor/include/PeerVisionDetector.h` |
+| Peer 检测核心 | `Armor/src/peer_detector.cpp`、`Armor/src/peer_config.cpp`、`Armor/include/peer/autoaim/` |
 | 串口协议 | `io/src/SerialPort.cpp`、`io/include/SerialPort.h` |
 | 性能记录 | `tools/camera_profile.cpp`、`tools/camera_profile.hpp` |
 | 运行配置 | `text.yaml`、`configs/tongji_vision.yaml` |
@@ -115,7 +134,7 @@
 当前默认值如下：
 
 ```yaml
-Algorithm.backend: tongji
+Algorithm.backend: peer
 Track.redetect_cycle_frames: 6
 Track.redetect_active_frames: 2
 Track.max_prediction_hold_s: 0.50
@@ -124,11 +143,17 @@ Track.lost_search_speed_deg_s: 10.0
 Camera.display_max_width: 960
 Camera.display_max_height: 720
 Camera.show_motion_state: 0
+USBCamera.enabled: false
 PnP.yaw_error_band_px: 0.3
 Planer.prefer_tracked_armor: true
 Transmit.enable_fire: false
 Transmit.fire_simulation: true
 ```
+
+Peer 模型和标签文件分别为 `model/peer_mlp.onnx` 与 `model/peer_label.txt`，由
+`configs/peer_vision.yaml` 引用。模型文件来自同伴仓库，尚未针对当前相机重新训练。
+
+`USBCamera.enabled=false` 是当前临时安全默认值：主程序不会打开 `video0`、`video2`，也不会创建两个侧面相机的异步推理线程。侧面相机修复后，将该值改为 `true`，确认设备名和画面方向后再做独立 A/B 测试。
 
 ## 实机验证顺序
 
@@ -186,10 +211,12 @@ git push origin HEAD
 
 ### P1 性能和帧率
 
-1. 解释代码配置 165 FPS 与日志约 24 FPS 的差异，检查相机触发模式、曝光时间、USB 带宽、SDK 帧率设置和查询队列。
-2. 以 camera profile 的 `display_ms` 为依据比较关闭显示、缩放显示和完整显示的循环频率，确认缩放窗口确实降低显示成本。
-3. 评估 Tongji OpenVINO 推理线程数、输入尺寸和 ROI。任何 ROI 优化都要同时检查目标脱锁时的召回率。
-4. 检查主相机和 USB 辅助相机在脱锁期间是否重复做完整识别，避免两个后端同时抢占 CPU。
+1. 先使用 `USBCamera.enabled=false`、`Camera.show=0` 采集同样的 1209 测试动作，记录循环频率、`detector_total_ms`、`classify_ms`、`display_ms`、捕获 FPS 和覆盖帧数，建立纯主视觉基线。
+2. 真实数据表明主完整检测约 65–70 ms（P95 约 82–86 ms），PnP/EKF/规划通常小于 2 ms；因此优先验证 Tongji/OpenVINO 推理，而不是先改控制器。
+3. 解释代码配置 165 FPS 与日志约 15–19 Hz 的差异，检查相机触发模式、曝光时间、USB 带宽、SDK 帧率设置和查询队列。最新帧策略造成约 89–91% 覆盖是预期的丢帧现象，但要保持帧龄低。
+4. 以 camera profile 的 `display_ms` 为依据比较关闭显示、缩放显示和完整显示的循环频率；当前显示 P95 约 48–55 ms，可能是第二大耗时来源。
+5. 在保持召回率的前提下 A/B 测试 Tongji OpenVINO `inference_threads`、输入尺寸和 ROI；随后再评估 6 帧周期（当前 2 帧完整检测 + 4 帧预测）。任何 ROI 或降采样优化都要检查脱锁重捕获时间。
+6. 侧面相机修复后单独打开 `USBCamera.enabled=true` 测试，确认两路异步检测不会再次抢占主视觉 CPU，并比较启用前后的主循环频率和检测召回率。
 
 ### P2 识别、预测和规划质量
 

@@ -15,10 +15,15 @@ Camera:
 # Select only the image-recognition backend.  PnP, EKF, trajectory planning
 # and the serial/electrical-control protocol remain the current implementation.
 Algorithm:
-  backend: tongji
-  config: configs/tongji_vision.yaml
+  # Imported classic detector from Kisketch/rm_vision_aim.  It uses the
+  # native TinyOnnxMlp/SIMD pipeline and feeds the existing PnP/EKF chain.
+  backend: peer
+  config: configs/peer_vision.yaml
 
 USBCamera:
+  # The two side USB cameras are temporarily disabled. Set true only after
+  # both devices are repaired and a separate USB-camera benchmark passes.
+  enabled: false
   usb_frame_rate: 120
   new_usb_exposure: 150 
 

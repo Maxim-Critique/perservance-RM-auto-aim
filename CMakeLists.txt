@@ -51,6 +51,7 @@ include_directories(
     ${CMAKE_SOURCE_DIR}/Backbone/include
     ${CMAKE_SOURCE_DIR}/io/include
     ${CMAKE_SOURCE_DIR}/Armor/include
+    ${CMAKE_SOURCE_DIR}/Armor/include/peer
     ${CMAKE_SOURCE_DIR}/Buff/include
     ${CMAKE_SOURCE_DIR}/Test/include
     ${CMAKE_SOURCE_DIR}/tools
@@ -88,6 +89,14 @@ file(GLOB_RECURSE commonSources CONFIGURE_DEPENDS
 list(FILTER commonSources EXCLUDE REGEX ".*/build/.*")
 # 从common中排除所有含main的文件，避免重复定义
 list(FILTER commonSources EXCLUDE REGEX ".*main\\.cpp$")
+
+# The imported area-resize implementation documents this flag because fused
+# multiply-add would change its bit-exact OpenCV compatibility path.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/Armor/src/peer_area_resize.cpp"
+        PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 
 if(NOT AUTO_AIM_TONGJI_VISION)
     # ArmorDetector keeps the public overload for source compatibility, but

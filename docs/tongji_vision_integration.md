@@ -16,7 +16,7 @@
 
 - `Armor/include/TongjiVisionDetector.h`
 - `Armor/src/TongjiVisionDetector.cpp`
-- `ArmorDetector::Detect` 通过 `text.yaml:Algorithm.backend` 选择视觉后端。
+- `ArmorDetector::Detect` 通过 `text.yaml:Algorithm.backend` 选择视觉后端（`peer`、`tongji` 或 `legacy`）。
 - 主相机 `AutoArmor` 和丢失时启用的 USB 辅助相机 `Perceptron` 都读取同一后端选择；USB 相机保持 BGR 输入，主相机按 HikRobot 的 RGB 输出转换。
 - `configs/tongji_vision.yaml` 保存 YOLO11/OpenVINO 配置。
 - `third_party/tongji/` 只保留 YOLO11 所需的视觉源文件和模型。

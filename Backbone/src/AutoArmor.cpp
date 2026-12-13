@@ -29,10 +29,22 @@ AutoArmor::AutoArmor(){
         if (config_path.is_relative()) {
             config_path = std::filesystem::path(YamlPath).parent_path() / config_path;
         }
-        tongji_config_path_ = std::filesystem::weakly_canonical(config_path).string();
-        use_tongji_ = true;
-        find_ptr = std::make_unique<ArmorDetector>(tongji_config_path_, true);
+        vision_config_path_ = std::filesystem::weakly_canonical(config_path).string();
+        vision_backend_ = backend;
+        find_ptr = std::make_unique<ArmorDetector>(vision_config_path_, true);
+    } else if (backend == "peer") {
+        std::filesystem::path config_path = algorithm["config"].as<std::string>();
+        if (config_path.is_relative()) {
+            config_path = std::filesystem::path(YamlPath).parent_path() / config_path;
+        }
+        vision_config_path_ = std::filesystem::weakly_canonical(config_path).string();
+        vision_backend_ = backend;
+        find_ptr = std::make_unique<ArmorDetector>(vision_config_path_, backend);
+        // HikRobot::Query delivers RGB after Bayer conversion; the imported
+        // detector's public contract is BGR.
+        find_ptr->SetInputRgb(true);
     } else if (backend == "legacy") {
+        vision_backend_ = backend;
         find_ptr = std::make_unique<ArmorDetector>(
             "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
             std::vector<std::string>{"negative","outpost","base"});
@@ -53,13 +65,15 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     dg.Vision2Control();
     const bool mode_changed = ds.armor_or_buff != last_mode_;
     if(mode_changed){
-        if (!use_tongji_) {
+        if (vision_backend_ == "legacy") {
             if(ds.armor_or_buff == 3) find_ptr = std::make_unique<ArmorDetector>(
                 "../model/outpost.onnx", "../model/label.txt", 0.7, 100,
                 std::vector<std::string>{"negative","base"});
             else find_ptr = std::make_unique<ArmorDetector>(
                 "../model/mlp.onnx", "../model/label.txt", 0.7, 180,
                 std::vector<std::string>{"negative","outpost","base"});
+        } else if (vision_backend_ == "peer") {
+            find_ptr->ResetState();
         }
         // A mode switch changes the detector/model semantics.  Never carry an
         // armor EKF into the new mode, and force a fresh full detection.

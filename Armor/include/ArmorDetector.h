@@ -10,6 +10,7 @@
 #include <memory>
 
 class TongjiVisionDetector;
+class PeerVisionDetector;
 
 class ArmorDetector {
 public:
@@ -30,11 +31,14 @@ public:
         const std::vector<std::string> &ignore_classes = {});
 
     explicit ArmorDetector(const std::string &tongji_config_path, bool tongji_backend);
+    explicit ArmorDetector(const std::string &peer_config_path,
+                            const std::string &backend_name);
     ~ArmorDetector();
 
     // 一体化主接口：灯条检测 → 装甲板匹配 → 数字分类 → 可视化
     Armors Detect(Mat &img, int enemy_color, int armor_mode = 0);
     void SetInputRgb(bool input_rgb);
+    void ResetState();
     Profile GetLastProfile() const { return last_profile_; }
 
 private:
@@ -61,6 +65,7 @@ private:
     std::mutex mutex_;
     Profile last_profile_;
     std::unique_ptr<TongjiVisionDetector> tongji_detector_;
+    std::unique_ptr<PeerVisionDetector> peer_detector_;
 };
 
 #endif

@@ -75,8 +75,8 @@ private:
     time_point last_time;                             // 上一次时间
     double compensate_pitch,compensate_yaw;           // pitch,yaw的补偿角
     std::unique_ptr<ArmorDetector> find_ptr;          // 识别指针（灯条+装甲板+数字分类）
-    bool use_tongji_ = false;                         // 仅切换视觉识别后端
-    std::string tongji_config_path_;
+    std::string vision_backend_ = "legacy";          // 当前图像识别后端
+    std::string vision_config_path_;
     double m_next_shoot_time;                         // 下一次开火时间
     double show;                                      // 主相机可视化开关
     bool show_motion_state = false;                   // 白底运动状态窗口，默认关闭
