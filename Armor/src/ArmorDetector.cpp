@@ -537,8 +537,8 @@ Armors ArmorDetector::Detect(Mat &img, int enemy_color, int armor_mode) {
     const auto total_begin = clock::now();
     last_profile_ = Profile{};
 
-    if (tongji_detector_) {
 #if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
+    if (tongji_detector_) {
         const auto armors = tongji_detector_->Detect(img, enemy_color, armor_mode);
         const auto &profile = tongji_detector_->GetLastProfile();
         // Keep the established telemetry columns meaningful for both
@@ -551,11 +551,8 @@ Armors ArmorDetector::Detect(Mat &img, int enemy_color, int armor_mode) {
         last_profile_.light_count = profile.raw_candidate_count;
         last_profile_.armor_count = profile.accepted_count;
         return armors;
-#else
-        throw std::logic_error(
-            "Tongji backend requested, but AUTO_AIM_TONGJI_VISION is disabled");
-#endif
     }
+#endif
 
     if (peer_detector_) {
         const auto armors = peer_detector_->Detect(img, enemy_color, armor_mode);

@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <string>
 #include <linux/videodev2.h>
-#include <systemd/sd-daemon.h>
 #include "AutoArmor.h"
 #include "AutoBuff.h"
 #include "hikrobot.hpp"

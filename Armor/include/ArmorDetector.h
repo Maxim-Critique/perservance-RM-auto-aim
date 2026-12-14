@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <memory>
 
+#if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
 class TongjiVisionDetector;
+#endif
 class PeerVisionDetector;
 
 class ArmorDetector {
@@ -64,7 +66,9 @@ private:
     double classify_threshold_;
     std::mutex mutex_;
     Profile last_profile_;
+#if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
     std::unique_ptr<TongjiVisionDetector> tongji_detector_;
+#endif
     std::unique_ptr<PeerVisionDetector> peer_detector_;
 };
 

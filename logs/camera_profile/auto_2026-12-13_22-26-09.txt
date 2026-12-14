@@ -1,0 +1,4 @@
+# camera_profile_version=3
+# duration_s=60.000
+# tab-separated; one row per action loop
+elapsed_ms	frame_index	frame_age_ms	camera_query_ms	serial_query_ms	record_ms	vision_ms	control_ms	display_ms	detector_total_ms	find_light_ms	find_armor_ms	extract_numbers_ms	classify_ms	detector_visualize_ms	solve_pnp_ms	ekf_ms	planner_ms	captured_frames	overwritten_frames	queried_frames	full_detection	prediction_only	prediction_age_ms	mode	aim_locked	observer_present	observer_lost	model_available	plan_valid	selected_index	preferred_index	legacy_nearest_index	target_yaw_deg	manage_yaw_deg	observed_yaw_deg	selection_offset_m	model_observation_error_m	safety_suppressed	tracking_frame_phase	lost_search_active	lost_search_direction	lost_search_yaw_deg	state_mode
