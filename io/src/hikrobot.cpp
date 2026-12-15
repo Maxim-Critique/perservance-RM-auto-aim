@@ -42,14 +42,28 @@ HikRobot::~HikRobot()
   tools::logger()->info("HikRobot destructed.");
 }
 
-void HikRobot::Query(cv::Mat & img, time_point & timestamp)
+bool HikRobot::Query(cv::Mat & img, time_point & timestamp)
 {
   CameraData data;
-  queue_.pop(data);
+  // A camera reconnect can take considerably longer than one frame period.
+  // Keep the action loop responsive and let it send a safe no-target command
+  // instead of blocking the UI/control thread for the whole reconnect.
+  if (!queue_.pop_for(data, 30ms)) {
+    static auto last_timeout_log = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (last_timeout_log.time_since_epoch().count() == 0 ||
+        now - last_timeout_log >= 1s) {
+      tools::logger()->warn(
+          "HikRobot frame timeout; camera may be reconnecting");
+      last_timeout_log = now;
+    }
+    return false;
+  }
   queried_frames_.fetch_add(1, std::memory_order_relaxed);
 
   img = data.img;
   timestamp = data.timestamp;
+  return true;
 }
 
 HikRobot::CameraStats HikRobot::GetStats() const noexcept

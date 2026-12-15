@@ -298,6 +298,8 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     last_stage_profile_.legacy_nearest_index = plan.legacy_nearest_index;
     last_stage_profile_.selection_offset_m = plan.selection_offset_m;
     last_stage_profile_.target_yaw_deg = tools::R2D(gimbal_angle.target_yaw);
+    last_stage_profile_.target_pitch_deg =
+        tools::R2D(gimbal_angle.target_pitch);
     last_stage_profile_.manage_yaw_deg = tools::R2D(gimbal_angle.manage_yaw);
     bool has_observation_debug = false;
     double observed_yaw = 0.0;

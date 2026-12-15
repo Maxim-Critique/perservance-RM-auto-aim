@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <linux/videodev2.h>
 #include "AutoArmor.h"
 #include "AutoBuff.h"
@@ -136,11 +137,39 @@ int main()
         std::string frame_state_mode = "NonArmor";
         AutoArmor::StageProfile frame_stage_profile{};
         auto stage_begin = std::chrono::steady_clock::now();
-        camera_->Query(img,t);
+        const bool camera_frame_available = camera_->Query(img,t);
         auto stage_end = std::chrono::steady_clock::now();
         frame_camera_query_ms = std::chrono::duration<double, std::milli>(
             stage_end - stage_begin).count();
         profile_camera_query_ms += frame_camera_query_ms;
+
+        // A camera reconnect must not freeze the control/UI loop.  Send a
+        // zeroed target command and keep repainting the last available frame
+        // until the capture daemon supplies a new image.
+        if (!camera_frame_available) {
+            dg.Vision2Control();
+            serial_->SendData(dg);
+            if (show && !img.empty()) {
+                cv::putText(
+                    img, "CAMERA FRAME TIMEOUT / RECONNECTING",
+                    cv::Point(10, 125), cv::FONT_HERSHEY_SIMPLEX, 0.7,
+                    cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+                cv::Mat display_img = img;
+                if (img.cols > display_max_width ||
+                    img.rows > display_max_height) {
+                    const double scale = std::min(
+                        static_cast<double>(display_max_width) / img.cols,
+                        static_cast<double>(display_max_height) / img.rows);
+                    cv::resize(img, display_img, cv::Size(), scale, scale,
+                               cv::INTER_AREA);
+                }
+                imshow("image", display_img);
+                cv::waitKey(1);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
         const double frame_age_ms = std::chrono::duration<double, std::milli>(
             stage_end - t).count();
         profile_frame_age_ms += frame_age_ms;
@@ -270,6 +299,7 @@ int main()
              frame_stage_profile.preferred_index,
              frame_stage_profile.legacy_nearest_index,
              frame_stage_profile.target_yaw_deg,
+             frame_stage_profile.target_pitch_deg,
              frame_stage_profile.manage_yaw_deg,
              frame_stage_profile.observed_yaw_deg,
              command_angles.yaw_deg,

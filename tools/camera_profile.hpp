@@ -50,6 +50,7 @@ public:
                 int preferred_index,
                 int legacy_nearest_index,
                 double target_yaw_deg,
+                double target_pitch_deg,
                 double manage_yaw_deg,
                 double observed_yaw_deg,
                 double command_yaw_deg,

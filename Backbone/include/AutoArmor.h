@@ -33,6 +33,7 @@ public:
         int preferred_index = -1;
         int legacy_nearest_index = -1;
         double target_yaw_deg = 0.0;
+        double target_pitch_deg = 0.0;
         double manage_yaw_deg = 0.0;
         double observed_yaw_deg = 0.0;
         double selection_offset_m = 0.0;

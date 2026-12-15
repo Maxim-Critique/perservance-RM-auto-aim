@@ -25,7 +25,10 @@ public:
 
   HikRobot(double exposure_us, double gain, const std::string & vid_pid);
   ~HikRobot();
-  void Query(cv::Mat& img,time_point& timestamp);
+  // Return false when no frame arrives before the timeout.  The camera
+  // daemon can be reconnecting, so callers must not block the control loop
+  // indefinitely while waiting for a frame.
+  bool Query(cv::Mat& img,time_point& timestamp);
   void SetExposure(double exposure_us);
   CameraStats GetStats() const noexcept;
 

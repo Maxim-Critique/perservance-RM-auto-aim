@@ -30,7 +30,7 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
             return;
         }
         writer_ << std::fixed << std::setprecision(3);
-        writer_ << "# camera_profile_version=5\n";
+        writer_ << "# camera_profile_version=6\n";
         writer_ << "# duration_s=" << duration_s_ << "\n";
         writer_ << "# tab-separated; one row per action loop\n";
         writer_ << "elapsed_ms\tframe_index\tframe_age_ms\t"
@@ -44,7 +44,8 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
                    "aim_locked\tobserver_present\tobserver_lost\t"
                    "model_available\tplan_valid\tselected_index\t"
                    "preferred_index\tlegacy_nearest_index\t"
-                   "target_yaw_deg\tmanage_yaw_deg\tobserved_yaw_deg\t"
+                   "target_yaw_deg\ttarget_pitch_deg\tmanage_yaw_deg\t"
+                   "observed_yaw_deg\t"
                    "command_yaw_deg\tcommand_pitch_deg\t"
                    "feedback_raw_yaw_deg\tfeedback_raw_pitch_deg\t"
                    "feedback_filtered_yaw_deg\tfeedback_filtered_pitch_deg\t"
@@ -104,6 +105,7 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  int preferred_index,
                                  int legacy_nearest_index,
                                  double target_yaw_deg,
+                                 double target_pitch_deg,
                                  double manage_yaw_deg,
                                  double observed_yaw_deg,
                                  double command_yaw_deg,
@@ -167,6 +169,7 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << preferred_index << '\t'
             << legacy_nearest_index << '\t'
             << target_yaw_deg << '\t'
+            << target_pitch_deg << '\t'
             << manage_yaw_deg << '\t'
             << observed_yaw_deg << '\t'
             << command_yaw_deg << '\t'
