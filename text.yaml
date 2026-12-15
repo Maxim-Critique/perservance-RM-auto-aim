@@ -91,8 +91,10 @@ Transmit:
   compensate_pitch: 0.8 # 朝上为正
   compensate_yaw: 0.4  # 朝左为正
   predict_time: 0.07
-  # Keep false for camera/gimbal experiments. Set true only after aim validation.
-  enable_fire: false
+  # The electrical controller currently gates the physical launcher.  Restore
+  # the vision-side fire request so the normal stable-aim condition is ready;
+  # the serial fire bit will be consumed only when this flag is enabled.
+  enable_fire: true
   # Show the same fire condition in the camera window without setting the
   # serial fire bit. The overlay reports SIM field and actual TX field separately.
   fire_simulation: true
