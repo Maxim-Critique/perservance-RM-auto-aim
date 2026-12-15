@@ -285,6 +285,14 @@ int main()
              frame_stage_profile.lost_search_active,
              frame_stage_profile.lost_search_direction,
              frame_stage_profile.lost_search_yaw_deg,
+             frame_stage_profile.control_profile,
+             frame_stage_profile.radial_distance_m,
+             frame_stage_profile.radial_distance_avg_3s_m,
+             frame_stage_profile.tangent_speed_mps,
+             frame_stage_profile.tangent_speed_avg_3s_mps,
+             frame_stage_profile.lost_search_omega_deg_s,
+             frame_stage_profile.command_yaw_rate_limit_deg_s,
+             frame_stage_profile.command_pitch_rate_limit_deg_s,
              frame_state_mode);
 
         ++profile_loop_count;

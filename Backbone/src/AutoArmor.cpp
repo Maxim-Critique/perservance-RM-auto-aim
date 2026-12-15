@@ -1,5 +1,6 @@
 #include "AutoArmor.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <exception>
 #include <filesystem>
@@ -62,6 +63,15 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     last_prediction_only_ = false;
     last_prediction_age_s_ = 0.0;
     last_stage_profile_ = StageProfile{};
+    last_stage_profile_.control_profile = control_profile_;
+    last_stage_profile_.command_yaw_rate_limit_deg_s =
+        command_yaw_rate_limit_deg_s_;
+    last_stage_profile_.command_pitch_rate_limit_deg_s =
+        command_pitch_rate_limit_deg_s_;
+    last_stage_profile_.radial_distance_avg_3s_m =
+        last_motion_summary_.radial_distance_avg_m;
+    last_stage_profile_.tangent_speed_avg_3s_mps =
+        last_motion_summary_.tangent_speed_avg_mps;
     dg.Vision2Control();
     const bool mode_changed = ds.armor_or_buff != last_mode_;
     if(mode_changed){
@@ -79,9 +89,8 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         // armor EKF into the new mode, and force a fresh full detection.
         aim_ptr.reset();
         tracking_frame_phase_ = 0;
-        recent_yaw_deltas_.clear();
-        has_last_tracking_yaw_ = false;
-        last_motion_direction_ = 0;
+        ResetTrackingMotion();
+        has_last_command_ = false;
         lost_search_active_ = false;
         model_mismatch_streak_ = 0;
         prediction_blocked_ = false;
@@ -202,6 +211,17 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             last_stage_profile_.lost_search_active = true;
             last_stage_profile_.lost_search_direction = lost_search_direction_;
             last_stage_profile_.lost_search_yaw_deg = tools::R2D(lost_search_yaw_);
+            last_stage_profile_.control_profile = control_profile_;
+            last_stage_profile_.radial_distance_avg_3s_m =
+                lost_search_radial_distance_m_;
+            last_stage_profile_.tangent_speed_avg_3s_mps =
+                lost_search_tangent_speed_mps_;
+            last_stage_profile_.lost_search_omega_deg_s =
+                tools::R2D(lost_search_last_omega_rad_s_);
+            last_stage_profile_.command_yaw_rate_limit_deg_s =
+                command_yaw_rate_limit_deg_s_;
+            last_stage_profile_.command_pitch_rate_limit_deg_s =
+                command_pitch_rate_limit_deg_s_;
             if(show){
                 cv::putText(
                     img,
@@ -413,6 +433,17 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
                 lost_search_direction_;
             last_stage_profile_.lost_search_yaw_deg =
                 tools::R2D(lost_search_yaw_);
+            last_stage_profile_.control_profile = control_profile_;
+            last_stage_profile_.radial_distance_avg_3s_m =
+                lost_search_radial_distance_m_;
+            last_stage_profile_.tangent_speed_avg_3s_mps =
+                lost_search_tangent_speed_mps_;
+            last_stage_profile_.lost_search_omega_deg_s =
+                tools::R2D(lost_search_last_omega_rad_s_);
+            last_stage_profile_.command_yaw_rate_limit_deg_s =
+                command_yaw_rate_limit_deg_s_;
+            last_stage_profile_.command_pitch_rate_limit_deg_s =
+                command_pitch_rate_limit_deg_s_;
             if(show){
                 cv::putText(
                     img,
@@ -445,54 +476,139 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     if(reacquired_after_search){
         // Do not treat the bounded recovery sweep itself as target motion.
         // Start a fresh direction history from the first reacquired frame.
-        recent_yaw_deltas_.clear();
-        has_last_tracking_yaw_ = false;
-        last_motion_direction_ = 0;
+        ResetTrackingMotion();
     }
-    UpdateTrackingMotion(gimbal_angle.target_yaw, ds.timestamp);
+    UpdateTrackingMotion(
+        model, plan.selected_index, gimbal_angle.target_yaw, ds.timestamp);
+    last_stage_profile_.radial_distance_m =
+        last_motion_summary_.radial_distance_m;
+    last_stage_profile_.radial_distance_avg_3s_m =
+        last_motion_summary_.radial_distance_avg_m;
+    last_stage_profile_.tangent_speed_mps =
+        last_motion_summary_.tangent_speed_mps;
+    last_stage_profile_.tangent_speed_avg_3s_mps =
+        last_motion_summary_.tangent_speed_avg_mps;
+    last_stage_profile_.control_profile = control_profile_;
+    last_stage_profile_.command_yaw_rate_limit_deg_s =
+        command_yaw_rate_limit_deg_s_;
+    last_stage_profile_.command_pitch_rate_limit_deg_s =
+        command_pitch_rate_limit_deg_s_;
     last_stage_profile_.tracking_frame_phase = frame_phase;
     Transmit(gimbal_angle,ds,dg);
     return true;
 }
 
 void AutoArmor::UpdateTrackingMotion(
-    double target_yaw, const time_point &timestamp)
+    const std::shared_ptr<KinematicModel> &model,
+    int selected_index,
+    double target_yaw,
+    const time_point &timestamp)
 {
-    if(!std::isfinite(target_yaw)) return;
+    if(!model || !std::isfinite(target_yaw)) return;
 
-    const double wrapped_yaw = WrapYaw(target_yaw);
-    if(has_last_tracking_yaw_){
-        const double delta = WrapYaw(wrapped_yaw - last_tracking_yaw_);
-        const bool timestamp_ok = !ValidTimestamp(last_tracking_timestamp_) ||
-            !ValidTimestamp(timestamp) || timestamp >= last_tracking_timestamp_;
-        if(timestamp_ok && std::abs(delta) >= tools::D2R(0.05)){
-            recent_yaw_deltas_.push_back(delta);
-            while(recent_yaw_deltas_.size() > 6) recent_yaw_deltas_.pop_front();
-            if(std::abs(delta) >= tools::D2R(0.10)){
-                last_motion_direction_ = delta > 0.0 ? 1 : -1;
-            }
+    const Armors armors = model->GetArmors(0.0);
+    if(armors.empty()) return;
+    int index = selected_index;
+    if(index < 0 || index >= static_cast<int>(armors.size())){
+        index = model->preferred_armor_index;
+    }
+    if(index < 0 || index >= static_cast<int>(armors.size())) index = 0;
+
+    const Armor &target = armors[static_cast<size_t>(index)];
+    const double range = std::hypot(target.abs_pose.x(), target.abs_pose.y());
+    if(!std::isfinite(range) || range < 1e-6) return;
+
+    // The target point velocity combines chassis/centre translation with the
+    // modelled rotation around the target centre.  The signed cross product
+    // is the line-of-sight tangential speed; its sign is exactly the sign of
+    // the bearing rate that must be reversed after lock loss.
+    const double rel_x = target.abs_pose.x() - model->center.x;
+    const double rel_y = target.abs_pose.y() - model->center.y;
+    const double vx = model->velocity.x - model->palstance * rel_y;
+    const double vy = model->velocity.y + model->palstance * rel_x;
+    const double tangent_speed =
+        (target.abs_pose.x() * vy - target.abs_pose.y() * vx) / range;
+    if(!std::isfinite(tangent_speed)) return;
+
+    if(ValidTimestamp(timestamp)){
+        motion_history_.push_back({timestamp, range, tangent_speed});
+        const auto cutoff = timestamp - std::chrono::duration_cast<
+            time_point::duration>(std::chrono::duration<double>(
+                motion_window_s_));
+        while(!motion_history_.empty() &&
+              ValidTimestamp(motion_history_.front().timestamp) &&
+              motion_history_.front().timestamp < cutoff){
+            motion_history_.pop_front();
         }
     }
+
+    last_motion_summary_ = SummarizeTrackingMotion(timestamp);
+    if(std::abs(tangent_speed) >= 0.02){
+        last_motion_direction_ = tangent_speed > 0.0 ? 1 : -1;
+    }
+
+    const double wrapped_yaw = WrapYaw(target_yaw);
     last_tracking_yaw_ = wrapped_yaw;
     if(ValidTimestamp(timestamp)) last_tracking_timestamp_ = timestamp;
     has_last_tracking_yaw_ = true;
 }
 
+AutoArmor::MotionSummary AutoArmor::SummarizeTrackingMotion(
+    const time_point &timestamp) const
+{
+    MotionSummary summary{};
+    if(motion_history_.empty()) return summary;
+
+    double range_sum = 0.0;
+    double tangent_sum = 0.0;
+    for(const MotionSample &sample : motion_history_){
+        if(!std::isfinite(sample.radial_distance_m) ||
+           !std::isfinite(sample.tangent_speed_mps)) continue;
+        if(ValidTimestamp(timestamp) && ValidTimestamp(sample.timestamp)){
+            const double age = std::chrono::duration<double>(
+                timestamp - sample.timestamp).count();
+            if(age < -0.05 || age > motion_window_s_ + 0.05) continue;
+        }
+        range_sum += sample.radial_distance_m;
+        tangent_sum += sample.tangent_speed_mps;
+        // motion_history_ is chronological, so the last accepted sample is
+        // the current value while the *_avg fields are the 3-second means.
+        summary.radial_distance_m = sample.radial_distance_m;
+        summary.tangent_speed_mps = sample.tangent_speed_mps;
+        ++summary.sample_count;
+    }
+    if(summary.sample_count == 0) return summary;
+    summary.radial_distance_avg_m = range_sum /
+        static_cast<double>(summary.sample_count);
+    summary.tangent_speed_avg_mps = tangent_sum /
+        static_cast<double>(summary.sample_count);
+    summary.valid = summary.sample_count >=
+        static_cast<std::size_t>(std::max(1, motion_min_samples_));
+    return summary;
+}
+
+void AutoArmor::ResetTrackingMotion()
+{
+    motion_history_.clear();
+    last_motion_summary_ = MotionSummary{};
+    has_last_tracking_yaw_ = false;
+    last_tracking_yaw_ = 0.0;
+    last_tracking_timestamp_ = time_point{};
+    last_motion_direction_ = 0;
+}
+
 int AutoArmor::DetermineLostSearchDirection() const
 {
-    double accumulated_delta = 0.0;
-    for(const double delta : recent_yaw_deltas_) accumulated_delta += delta;
-
     int motion_direction = 0;
-    if(std::abs(accumulated_delta) >= tools::D2R(0.20)){
-        motion_direction = accumulated_delta > 0.0 ? 1 : -1;
+    if(lost_search_motion_valid_ &&
+       std::abs(lost_search_tangent_speed_mps_) >= 0.02){
+        motion_direction = lost_search_tangent_speed_mps_ > 0.0 ? 1 : -1;
     }else{
         motion_direction = last_motion_direction_;
     }
 
-    // A stationary target has no measurable sign.  Use a deterministic left
-    // fallback so the search still moves, while all moving-target cases use
-    // the reverse of the measured last motion.
+    // A stationary target has no measurable sign. Use a deterministic left
+    // fallback so the bounded search still moves.
     if(motion_direction == 0) motion_direction = 1;
     return -motion_direction;
 }
@@ -502,11 +618,17 @@ bool AutoArmor::BeginLostSearch(const Data_Save &ds)
     if(lost_search_active_) return true;
     if(!has_last_tracking_yaw_) return false;
 
+    last_motion_summary_ = SummarizeTrackingMotion(ds.timestamp);
+    lost_search_motion_valid_ = last_motion_summary_.valid;
+    lost_search_radial_distance_m_ = last_motion_summary_.radial_distance_avg_m;
+    lost_search_tangent_speed_mps_ = last_motion_summary_.tangent_speed_avg_mps;
     lost_search_direction_ = DetermineLostSearchDirection();
     lost_search_origin_yaw_ = last_tracking_yaw_;
     lost_search_yaw_ = lost_search_origin_yaw_;
     lost_search_start_time_ = ValidTimestamp(ds.timestamp)
         ? ds.timestamp : last_tracking_timestamp_;
+    lost_search_last_update_time_ = lost_search_start_time_;
+    lost_search_last_omega_rad_s_ = 0.0;
     lost_search_active_ = true;
     return true;
 }
@@ -521,30 +643,138 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
             ds.timestamp - lost_search_start_time_).count();
         if(!std::isfinite(elapsed_s) || elapsed_s < 0.0) elapsed_s = 0.0;
     }
-    const double offset_deg = std::min(
-        lost_search_span_deg_, lost_search_speed_deg_s_ * elapsed_s);
-    lost_search_yaw_ = WrapYaw(
-        lost_search_origin_yaw_ +
-        lost_search_direction_ * tools::D2R(offset_deg));
+    if(elapsed_s > lost_search_timeout_s_) return false;
 
+    double dt_s = 0.0;
+    if(ValidTimestamp(ds.timestamp) &&
+       ValidTimestamp(lost_search_last_update_time_)){
+        dt_s = std::chrono::duration<double>(
+            ds.timestamp - lost_search_last_update_time_).count();
+        if(!std::isfinite(dt_s) || dt_s < 0.0) dt_s = 0.0;
+    }
+    dt_s = std::clamp(dt_s, 0.0, 0.10);
+
+    const bool adaptive = lost_search_motion_valid_ &&
+        elapsed_s <= lost_search_adaptive_duration_s_ &&
+        lost_search_radial_distance_m_ > 1e-6;
+    double omega = 0.0;
+    if(adaptive){
+        const double range = std::max(
+            lost_search_min_range_m_, lost_search_radial_distance_m_);
+        const double distance_gain = std::clamp(
+            range / (range + lost_search_range_gain_m_),
+            lost_search_min_gain_, 1.0);
+        // Reverse at half the measured tangential speed, with a distance
+        // gain: close targets get a deliberately slower angular command so
+        // the A-gear pitch/yaw loop does not amplify its own feedback error.
+        omega = -lost_search_reverse_fraction_ * distance_gain *
+            lost_search_tangent_speed_mps_ / range;
+        const double max_rate = tools::D2R(lost_search_max_rate_deg_s_);
+        omega = std::clamp(omega, -max_rate, max_rate);
+    }else{
+        omega = tools::D2R(
+            static_cast<double>(lost_search_direction_) *
+            lost_search_speed_deg_s_);
+    }
+
+    const double max_accel = tools::D2R(lost_search_max_accel_deg_s2_);
+    if(dt_s > 0.0 && max_accel > 0.0){
+        omega = std::clamp(
+            omega,
+            lost_search_last_omega_rad_s_ - max_accel * dt_s,
+            lost_search_last_omega_rad_s_ + max_accel * dt_s);
+    }
+    if(std::abs(omega) > 1e-9){
+        lost_search_direction_ = omega > 0.0 ? 1 : -1;
+    }
+    lost_search_last_omega_rad_s_ = omega;
+    lost_search_yaw_ = WrapYaw(lost_search_yaw_ + omega * dt_s);
+    lost_search_last_update_time_ = ds.timestamp;
+
+    const double offset_deg = std::abs(tools::R2D(WrapYaw(
+        lost_search_yaw_ - lost_search_origin_yaw_)));
+    if(offset_deg >= lost_search_span_deg_) return false;
+
+    double command_yaw_deg = tools::R2D(lost_search_yaw_) + compensate_yaw;
+    double command_pitch_deg = tools::R2D(ds.camera_pitch_angle);
+    ApplyCommandSlew(
+        command_yaw_deg, command_pitch_deg, ds.timestamp,
+        command_yaw_deg, command_pitch_deg);
     const int32_t yaw = static_cast<int32_t>(std::lround(
-        (tools::R2D(lost_search_yaw_) + compensate_yaw) * 1e4));
-    // Search only in yaw.  Adding the normal pitch compensation to the
-    // measured pitch on every search frame creates a positive feedback loop:
-    // each new command asks for another +compensate_pitch above the angle just
-    // reached by the gimbal.  Valid model tracking still applies the normal
-    // compensation in Transmit().
+        command_yaw_deg * 1e4));
+    // Search only in yaw. Adding normal pitch compensation to the measured
+    // pitch on every search frame creates a positive feedback loop.
     const int32_t pitch = static_cast<int32_t>(std::lround(
-        tools::R2D(ds.camera_pitch_angle) * 1e4));
+        command_pitch_deg * 1e4));
     // found=2 is the established non-fire search indication used by the
-    // existing protocol.  No electrical-control code or fire flag changes.
+    // existing protocol. No electrical-control code or fire flag changes.
     dg.Vision2Control(yaw, pitch, 0, 2, 0);
     return true;
 }
 
+void AutoArmor::ApplyCommandSlew(
+    double desired_yaw_deg,
+    double desired_pitch_deg,
+    const time_point &timestamp,
+    double &yaw_deg,
+    double &pitch_deg)
+{
+    if(!std::isfinite(desired_yaw_deg) || !std::isfinite(desired_pitch_deg)){
+        yaw_deg = has_last_command_ ? last_command_yaw_deg_ : 0.0;
+        pitch_deg = has_last_command_ ? last_command_pitch_deg_ : 0.0;
+        return;
+    }
+    if(!has_last_command_ || !ValidTimestamp(timestamp) ||
+       !ValidTimestamp(last_command_timestamp_)){
+        yaw_deg = WrapYaw(tools::D2R(desired_yaw_deg));
+        yaw_deg = tools::R2D(yaw_deg);
+        pitch_deg = desired_pitch_deg;
+        last_command_yaw_deg_ = yaw_deg;
+        last_command_pitch_deg_ = pitch_deg;
+        last_command_timestamp_ = timestamp;
+        has_last_command_ = true;
+        return;
+    }
+
+    double dt_s = std::chrono::duration<double>(
+        timestamp - last_command_timestamp_).count();
+    if(!std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 0.20){
+        // A long camera/serial gap is a new control segment; holding the old
+        // command here would leave the gimbal frozen after recovery.
+        yaw_deg = WrapYaw(tools::D2R(desired_yaw_deg));
+        yaw_deg = tools::R2D(yaw_deg);
+        pitch_deg = desired_pitch_deg;
+        last_command_yaw_deg_ = yaw_deg;
+        last_command_pitch_deg_ = pitch_deg;
+        last_command_timestamp_ = timestamp;
+        return;
+    }
+    const double yaw_delta = WrapYaw(
+        tools::D2R(desired_yaw_deg - last_command_yaw_deg_));
+    const double max_yaw_delta = tools::D2R(
+        command_yaw_rate_limit_deg_s_) * dt_s;
+    const double max_pitch_delta = command_pitch_rate_limit_deg_s_ * dt_s;
+    const double limited_yaw_delta = dt_s > 0.0
+        ? std::clamp(yaw_delta, -max_yaw_delta, max_yaw_delta) : 0.0;
+    const double limited_pitch_delta = dt_s > 0.0
+        ? std::clamp(desired_pitch_deg - last_command_pitch_deg_,
+                     -max_pitch_delta, max_pitch_delta) : 0.0;
+    yaw_deg = tools::R2D(WrapYaw(
+        tools::D2R(last_command_yaw_deg_) + limited_yaw_delta));
+    pitch_deg = last_command_pitch_deg_ + limited_pitch_delta;
+    last_command_yaw_deg_ = yaw_deg;
+    last_command_pitch_deg_ = pitch_deg;
+    last_command_timestamp_ = timestamp;
+}
+
 void AutoArmor::Transmit(const Gimbal_Angle &gimbal_angle,const Data_Save &ds,Data_Get &dg){
-    int32_t yaw = (tools::R2D(gimbal_angle.manage_yaw) + compensate_yaw) * 1e4;
-    int32_t pitch = (tools::R2D(gimbal_angle.target_pitch) + compensate_pitch) * 1e4;
+    double command_yaw_deg = tools::R2D(gimbal_angle.manage_yaw) + compensate_yaw;
+    double command_pitch_deg = tools::R2D(gimbal_angle.target_pitch) + compensate_pitch;
+    ApplyCommandSlew(
+        command_yaw_deg, command_pitch_deg, ds.timestamp,
+        command_yaw_deg, command_pitch_deg);
+    const int32_t yaw = static_cast<int32_t>(std::lround(command_yaw_deg * 1e4));
+    const int32_t pitch = static_cast<int32_t>(std::lround(command_pitch_deg * 1e4));
     const auto yaw_error_deg = [&](double desired_yaw) {
         return std::abs(tools::R2D(_std_radian(
             desired_yaw + tools::D2R(compensate_yaw) -
@@ -680,10 +910,50 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             track_node ? track_node["lost_search_span_deg"] : YAML::Node{};
         const YAML::Node search_speed_node =
             track_node ? track_node["lost_search_speed_deg_s"] : YAML::Node{};
+        const YAML::Node motion_window_node =
+            track_node ? track_node["motion_window_s"] : YAML::Node{};
+        const YAML::Node motion_min_samples_node =
+            track_node ? track_node["motion_min_samples"] : YAML::Node{};
+        const YAML::Node reverse_fraction_node =
+            track_node ? track_node["lost_search_reverse_fraction"] : YAML::Node{};
+        const YAML::Node min_range_node =
+            track_node ? track_node["lost_search_min_range_m"] : YAML::Node{};
+        const YAML::Node range_gain_node =
+            track_node ? track_node["lost_search_range_gain_m"] : YAML::Node{};
+        const YAML::Node min_gain_node =
+            track_node ? track_node["lost_search_min_gain"] : YAML::Node{};
+        const YAML::Node max_rate_node =
+            track_node ? track_node["lost_search_max_rate_deg_s"] : YAML::Node{};
+        const YAML::Node max_accel_node =
+            track_node ? track_node["lost_search_max_accel_deg_s2"] : YAML::Node{};
+        const YAML::Node adaptive_duration_node =
+            track_node ? track_node["lost_search_adaptive_duration_s"] : YAML::Node{};
+        const YAML::Node timeout_node =
+            track_node ? track_node["lost_search_timeout_s"] : YAML::Node{};
         lost_search_span_deg_ = search_span_node
             ? search_span_node.as<double>() : 10.0;
         lost_search_speed_deg_s_ = search_speed_node
             ? search_speed_node.as<double>() : 10.0;
+        motion_window_s_ = motion_window_node
+            ? motion_window_node.as<double>() : 3.0;
+        motion_min_samples_ = motion_min_samples_node
+            ? motion_min_samples_node.as<int>() : 5;
+        lost_search_reverse_fraction_ = reverse_fraction_node
+            ? reverse_fraction_node.as<double>() : 0.5;
+        lost_search_min_range_m_ = min_range_node
+            ? min_range_node.as<double>() : 0.5;
+        lost_search_range_gain_m_ = range_gain_node
+            ? range_gain_node.as<double>() : 1.5;
+        lost_search_min_gain_ = min_gain_node
+            ? min_gain_node.as<double>() : 0.30;
+        lost_search_max_rate_deg_s_ = max_rate_node
+            ? max_rate_node.as<double>() : 90.0;
+        lost_search_max_accel_deg_s2_ = max_accel_node
+            ? max_accel_node.as<double>() : 360.0;
+        lost_search_adaptive_duration_s_ = adaptive_duration_node
+            ? adaptive_duration_node.as<double>() : 0.80;
+        lost_search_timeout_s_ = timeout_node
+            ? timeout_node.as<double>() : 1.50;
         if(redetect_cycle_frames_ < 1 ||
            redetect_active_frames_ < 1 ||
            redetect_active_frames_ > redetect_cycle_frames_){
@@ -706,6 +976,68 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
            lost_search_speed_deg_s_ <= 0.0){
             throw std::runtime_error(
                 "Track lost-search span and speed must be finite and positive");
+        }
+        if(!std::isfinite(motion_window_s_) || motion_window_s_ <= 0.0 ||
+           motion_min_samples_ < 1 || motion_min_samples_ > 1000 ||
+           !std::isfinite(lost_search_reverse_fraction_) ||
+           lost_search_reverse_fraction_ < 0.0 ||
+           lost_search_reverse_fraction_ > 1.0 ||
+           !std::isfinite(lost_search_min_range_m_) ||
+           lost_search_min_range_m_ <= 0.0 ||
+           !std::isfinite(lost_search_range_gain_m_) ||
+           lost_search_range_gain_m_ < 0.0 ||
+           !std::isfinite(lost_search_min_gain_) ||
+           lost_search_min_gain_ < 0.0 || lost_search_min_gain_ > 1.0 ||
+           !std::isfinite(lost_search_max_rate_deg_s_) ||
+           lost_search_max_rate_deg_s_ <= 0.0 ||
+           !std::isfinite(lost_search_max_accel_deg_s2_) ||
+           lost_search_max_accel_deg_s2_ <= 0.0 ||
+           !std::isfinite(lost_search_adaptive_duration_s_) ||
+           lost_search_adaptive_duration_s_ < 0.0 ||
+           !std::isfinite(lost_search_timeout_s_) ||
+           lost_search_timeout_s_ <= 0.0){
+            throw std::runtime_error(
+                "Track motion/lost-search parameters are invalid");
+        }
+        const YAML::Node control_node = config["Control"];
+        std::string profile = control_node && control_node["profile"]
+            ? control_node["profile"].as<std::string>() : "auto";
+        std::transform(profile.begin(), profile.end(), profile.begin(),
+                       [](unsigned char c) { return static_cast<char>(
+                           std::tolower(c)); });
+        if(profile == "a" || profile == "gear_a" || profile == "jia"){
+            control_profile_ = 1;
+        }else if(profile == "b" || profile == "gear_b" || profile == "yi"){
+            control_profile_ = 2;
+        }else if(profile == "auto" || profile == "neutral"){
+            control_profile_ = 0;
+        }else{
+            throw std::runtime_error(
+                "Control.profile must be auto, A/gear_a or B/gear_b");
+        }
+        const YAML::Node yaw_rate_node = control_node
+            ? control_node["command_yaw_rate_deg_s"] : YAML::Node{};
+        const YAML::Node pitch_rate_node = control_node
+            ? control_node["command_pitch_rate_deg_s"] : YAML::Node{};
+        const YAML::Node gear_a_pitch_node = control_node
+            ? control_node["gear_a_pitch_rate_deg_s"] : YAML::Node{};
+        const YAML::Node gear_b_pitch_node = control_node
+            ? control_node["gear_b_pitch_rate_deg_s"] : YAML::Node{};
+        command_yaw_rate_limit_deg_s_ = yaw_rate_node
+            ? yaw_rate_node.as<double>() : 240.0;
+        command_pitch_rate_limit_deg_s_ = pitch_rate_node
+            ? pitch_rate_node.as<double>() : 180.0;
+        if(control_profile_ == 1 && gear_a_pitch_node){
+            command_pitch_rate_limit_deg_s_ = gear_a_pitch_node.as<double>();
+        }else if(control_profile_ == 2 && gear_b_pitch_node){
+            command_pitch_rate_limit_deg_s_ = gear_b_pitch_node.as<double>();
+        }
+        if(!std::isfinite(command_yaw_rate_limit_deg_s_) ||
+           command_yaw_rate_limit_deg_s_ <= 0.0 ||
+           !std::isfinite(command_pitch_rate_limit_deg_s_) ||
+           command_pitch_rate_limit_deg_s_ <= 0.0){
+            throw std::runtime_error(
+                "Control command rate limits must be finite and positive");
         }
         show = config["Camera"]["show"].as<int>();
         const YAML::Node motion_state_node = config["Camera"][

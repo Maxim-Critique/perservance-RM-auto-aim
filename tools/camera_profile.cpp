@@ -30,7 +30,7 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
             return;
         }
         writer_ << std::fixed << std::setprecision(3);
-        writer_ << "# camera_profile_version=4\n";
+        writer_ << "# camera_profile_version=5\n";
         writer_ << "# duration_s=" << duration_s_ << "\n";
         writer_ << "# tab-separated; one row per action loop\n";
         writer_ << "elapsed_ms\tframe_index\tframe_age_ms\t"
@@ -51,7 +51,12 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
                    "selection_offset_m\tmodel_observation_error_m\t"
                    "safety_suppressed\ttracking_frame_phase\t"
                    "lost_search_active\tlost_search_direction\t"
-                   "lost_search_yaw_deg\tstate_mode\n";
+                   "lost_search_yaw_deg\tcontrol_profile\t"
+                   "radial_distance_m\tradial_distance_avg_3s_m\t"
+                   "tangent_speed_mps\ttangent_speed_avg_3s_mps\t"
+                   "lost_search_omega_deg_s\t"
+                   "command_yaw_rate_limit_deg_s\t"
+                   "command_pitch_rate_limit_deg_s\tstate_mode\n";
         writer_.flush();
         tools::logger()->info("Camera profile: writing {}", path_);
     } catch (const std::exception &error) {
@@ -114,6 +119,14 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  bool lost_search_active,
                                  int lost_search_direction,
                                  double lost_search_yaw_deg,
+                                 int control_profile,
+                                 double radial_distance_m,
+                                 double radial_distance_avg_3s_m,
+                                 double tangent_speed_mps,
+                                 double tangent_speed_avg_3s_mps,
+                                 double lost_search_omega_deg_s,
+                                 double command_yaw_rate_limit_deg_s,
+                                 double command_pitch_rate_limit_deg_s,
                                  const std::string &state_mode) {
     if (!writer_.is_open()) return;
     const double elapsed_s = std::chrono::duration<double>(
@@ -169,6 +182,14 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << (lost_search_active ? 1 : 0) << '\t'
             << lost_search_direction << '\t'
             << lost_search_yaw_deg << '\t'
+            << control_profile << '\t'
+            << radial_distance_m << '\t'
+            << radial_distance_avg_3s_m << '\t'
+            << tangent_speed_mps << '\t'
+            << tangent_speed_avg_3s_mps << '\t'
+            << lost_search_omega_deg_s << '\t'
+            << command_yaw_rate_limit_deg_s << '\t'
+            << command_pitch_rate_limit_deg_s << '\t'
             << state_mode << '\n';
     ++records_;
     // Keep the file useful if the process is stopped or power is removed,

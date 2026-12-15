@@ -5,6 +5,8 @@
 #include "ArmorDetector.h"
 #include <algorithm>
 #include <deque>
+#include <cstddef>
+#include <string>
 #include <sys/time.h>
 
 class AutoArmor{
@@ -40,6 +42,15 @@ public:
         bool lost_search_active = false;
         int lost_search_direction = 0;
         double lost_search_yaw_deg = 0.0;
+        // Three-second motion summary used by adaptive lost-target search.
+        int control_profile = 0;  // 0=auto, 1=gear A, 2=gear B
+        double radial_distance_m = 0.0;
+        double radial_distance_avg_3s_m = 0.0;
+        double tangent_speed_mps = 0.0;
+        double tangent_speed_avg_3s_mps = 0.0;
+        double lost_search_omega_deg_s = 0.0;
+        double command_yaw_rate_limit_deg_s = 0.0;
+        double command_pitch_rate_limit_deg_s = 0.0;
     };
 
     AutoArmor();
@@ -61,12 +72,39 @@ private:
     YAML::Node readYAML(const std::string& filename);
     // 可视化
     void ShowArmors(const Armors &armor,Mat &img);
-    // Track target yaw over recent valid frames so a loss can start a bounded
-    // reverse search without involving the electrical-control implementation.
-    void UpdateTrackingMotion(double target_yaw, const time_point &timestamp);
+    struct MotionSample {
+        time_point timestamp{};
+        double radial_distance_m = 0.0;
+        double tangent_speed_mps = 0.0;
+    };
+
+    struct MotionSummary {
+        bool valid = false;
+        std::size_t sample_count = 0;
+        double radial_distance_m = 0.0;
+        double tangent_speed_mps = 0.0;
+        double radial_distance_avg_m = 0.0;
+        double tangent_speed_avg_mps = 0.0;
+    };
+
+    // Estimate line-of-sight radial distance and tangential speed from the
+    // kinematic model, retaining the last motion_window_s_ seconds.
+    void UpdateTrackingMotion(
+        const std::shared_ptr<KinematicModel> &model,
+        int selected_index,
+        double target_yaw,
+        const time_point &timestamp);
+    MotionSummary SummarizeTrackingMotion(const time_point &timestamp) const;
+    void ResetTrackingMotion();
     int DetermineLostSearchDirection() const;
     bool BeginLostSearch(const Data_Save &ds);
     bool SendLostSearch(const Data_Save &ds, Data_Get &dg);
+    void ApplyCommandSlew(
+        double desired_yaw_deg,
+        double desired_pitch_deg,
+        const time_point &timestamp,
+        double &yaw_deg,
+        double &pitch_deg);
     /////////////////////////////////变量/////////////////////////////
     double time_interval;                             // 两次时间间隔
     std::unique_ptr<Aim> aim_ptr;                     // 整车观测的指针
@@ -100,7 +138,10 @@ private:
     bool prediction_blocked_ = false;
     StageProfile last_stage_profile_;
 
-    std::deque<double> recent_yaw_deltas_;
+    std::deque<MotionSample> motion_history_;
+    double motion_window_s_ = 3.0;
+    int motion_min_samples_ = 5;
+    MotionSummary last_motion_summary_;
     bool has_last_tracking_yaw_ = false;
     double last_tracking_yaw_ = 0.0;
     time_point last_tracking_timestamp_{};
@@ -111,6 +152,31 @@ private:
     double lost_search_origin_yaw_ = 0.0;
     double lost_search_yaw_ = 0.0;
     time_point lost_search_start_time_{};
+    time_point lost_search_last_update_time_{};
     double lost_search_span_deg_ = 10.0;
     double lost_search_speed_deg_s_ = 10.0;
+    double lost_search_reverse_fraction_ = 0.5;
+    double lost_search_min_range_m_ = 0.5;
+    double lost_search_range_gain_m_ = 1.5;
+    double lost_search_min_gain_ = 0.30;
+    double lost_search_max_rate_deg_s_ = 90.0;
+    double lost_search_max_accel_deg_s2_ = 360.0;
+    double lost_search_adaptive_duration_s_ = 0.80;
+    double lost_search_timeout_s_ = 1.50;
+    double lost_search_last_omega_rad_s_ = 0.0;
+    double lost_search_radial_distance_m_ = 0.0;
+    double lost_search_tangent_speed_mps_ = 0.0;
+    bool lost_search_motion_valid_ = false;
+
+    // The current USB feedback protocol does not expose the remote switch
+    // position/Gimbal_Mode. Keep the selected electrical-control profile
+    // explicit and log it; "auto" is a neutral safe profile until the
+    // firmware protocol is extended.
+    int control_profile_ = 0;
+    double command_yaw_rate_limit_deg_s_ = 240.0;
+    double command_pitch_rate_limit_deg_s_ = 180.0;
+    bool has_last_command_ = false;
+    double last_command_yaw_deg_ = 0.0;
+    double last_command_pitch_deg_ = 0.0;
+    time_point last_command_timestamp_{};
 };

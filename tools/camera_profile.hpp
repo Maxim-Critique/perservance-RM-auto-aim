@@ -65,6 +65,14 @@ public:
                 bool lost_search_active,
                 int lost_search_direction,
                 double lost_search_yaw_deg,
+                int control_profile,
+                double radial_distance_m,
+                double radial_distance_avg_3s_m,
+                double tangent_speed_mps,
+                double tangent_speed_avg_3s_mps,
+                double lost_search_omega_deg_s,
+                double command_yaw_rate_limit_deg_s,
+                double command_pitch_rate_limit_deg_s,
                 const std::string &state_mode);
 
     bool Enabled() const { return writer_.is_open(); }
