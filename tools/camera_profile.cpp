@@ -30,7 +30,7 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
             return;
         }
         writer_ << std::fixed << std::setprecision(3);
-        writer_ << "# camera_profile_version=3\n";
+        writer_ << "# camera_profile_version=4\n";
         writer_ << "# duration_s=" << duration_s_ << "\n";
         writer_ << "# tab-separated; one row per action loop\n";
         writer_ << "elapsed_ms\tframe_index\tframe_age_ms\t"
@@ -45,6 +45,9 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
                    "model_available\tplan_valid\tselected_index\t"
                    "preferred_index\tlegacy_nearest_index\t"
                    "target_yaw_deg\tmanage_yaw_deg\tobserved_yaw_deg\t"
+                   "command_yaw_deg\tcommand_pitch_deg\t"
+                   "feedback_raw_yaw_deg\tfeedback_raw_pitch_deg\t"
+                   "feedback_filtered_yaw_deg\tfeedback_filtered_pitch_deg\t"
                    "selection_offset_m\tmodel_observation_error_m\t"
                    "safety_suppressed\ttracking_frame_phase\t"
                    "lost_search_active\tlost_search_direction\t"
@@ -98,6 +101,12 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  double target_yaw_deg,
                                  double manage_yaw_deg,
                                  double observed_yaw_deg,
+                                 double command_yaw_deg,
+                                 double command_pitch_deg,
+                                 double feedback_raw_yaw_deg,
+                                 double feedback_raw_pitch_deg,
+                                 double feedback_filtered_yaw_deg,
+                                 double feedback_filtered_pitch_deg,
                                  double selection_offset_m,
                                  double model_observation_error_m,
                                  bool safety_suppressed,
@@ -147,6 +156,12 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << target_yaw_deg << '\t'
             << manage_yaw_deg << '\t'
             << observed_yaw_deg << '\t'
+            << command_yaw_deg << '\t'
+            << command_pitch_deg << '\t'
+            << feedback_raw_yaw_deg << '\t'
+            << feedback_raw_pitch_deg << '\t'
+            << feedback_filtered_yaw_deg << '\t'
+            << feedback_filtered_pitch_deg << '\t'
             << selection_offset_m << '\t'
             << model_observation_error_m << '\t'
             << (safety_suppressed ? 1 : 0) << '\t'

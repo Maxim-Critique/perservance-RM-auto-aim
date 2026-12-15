@@ -18,6 +18,12 @@ struct Data_Save {
     double camera_yaw_angle = 0.0;
     double camera_pitch_angle = 0.0;
     double camera_roll_angle = 0.0;
+    // Raw electrical-control feedback before the vision-side median filter.
+    // camera_yaw_angle/camera_pitch_angle remain the filtered values used by
+    // PnP, EKF and control.  Keeping both values lets the camera profile
+    // quantify whether filtering actually removes the feedback jitter.
+    double raw_camera_yaw_angle = 0.0;
+    double raw_camera_pitch_angle = 0.0;
     double go_back = 0.0;           // 自瞄或大符
     double armor_or_buff = 1;       // 自瞄或大符
     int color = 0;                   // 敌方颜色

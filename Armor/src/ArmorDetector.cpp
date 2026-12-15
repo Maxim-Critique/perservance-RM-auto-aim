@@ -1,9 +1,7 @@
 #include <opencv2/highgui.hpp>
 #include <eigen3/Eigen/Dense>
 #include "ArmorDetector.h"
-#if defined(AUTO_AIM_TONGJI_VISION_ENABLED)
 #include "TongjiVisionDetector.h"
-#endif
 #include "PeerVisionDetector.h"
 #include "Base.h"
 #include "math_tools.hpp"

@@ -90,6 +90,10 @@ private:
     int redetect_active_frames_ = 2;
     int tracking_frame_phase_ = 0;
     double max_prediction_hold_s_ = 0.50;
+    // A short mismatch grace period prevents one bad association from
+    // cancelling an already active reverse search.  It never permits fire.
+    int model_mismatch_grace_frames_ = 2;
+    int model_mismatch_streak_ = 0;
     bool last_detection_ran_ = false;
     bool last_prediction_only_ = false;
     double last_prediction_age_s_ = 0.0;

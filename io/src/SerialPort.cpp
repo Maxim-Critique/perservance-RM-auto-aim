@@ -8,7 +8,53 @@
 #include "SerialPort.h"
 #include "math_tools.hpp"
 #include <algorithm>
+#include <cmath>
+#include <deque>
 #include <poll.h>
+
+namespace {
+
+constexpr std::size_t kFeedbackMedianWindow = 5;
+
+// A short median filter removes isolated electrical-control feedback spikes
+// without introducing the phase lag of an EKF.  Yaw is treated as circular so
+// a sample crossing +/-pi is not interpreted as a huge jump.
+class MedianAngleFilter {
+public:
+    explicit MedianAngleFilter(bool circular) : circular_(circular) {}
+
+    double Push(double sample)
+    {
+        if (!std::isfinite(sample)) return last_output_;
+        samples_.push_back(sample);
+        while (samples_.size() > kFeedbackMedianWindow) samples_.pop_front();
+
+        std::vector<double> ordered;
+        ordered.reserve(samples_.size());
+        if (circular_) {
+            for (const double value : samples_) {
+                ordered.push_back(sample +
+                    std::remainder(value - sample, 2.0 * PI));
+            }
+        } else {
+            ordered.assign(samples_.begin(), samples_.end());
+        }
+        std::sort(ordered.begin(), ordered.end());
+        const double median = ordered[ordered.size() / 2];
+        last_output_ = circular_
+            ? _std_radian(median)
+            : median;
+        return last_output_;
+    }
+
+private:
+    bool circular_;
+    std::deque<double> samples_;
+    double last_output_ = 0.0;
+};
+
+}  // namespace
+
 namespace io
 {
 bool SerialPort::configure_serial(int fd)
@@ -91,6 +137,8 @@ void SerialPort::read_data()
     serial_thread_=std::thread{[this] {
         tools::logger()->info("serial thread started.");
         constexpr size_t FEEDBACK_FRAME_SIZE = 21;
+        MedianAngleFilter yaw_filter(true);
+        MedianAngleFilter pitch_filter(false);
         std::vector<unsigned char> stream_buffer;
         stream_buffer.reserve(FEEDBACK_FRAME_SIZE * 4);
         int error_count = 0;
@@ -172,8 +220,12 @@ void SerialPort::read_data()
                 
                 // 使用预计算的缩放因子
                 static constexpr double SCALE = PI / 180.0 / 10000.0;
-                ds.camera_yaw_angle = _std_radian(yaw_ * SCALE * 10);
-                ds.camera_pitch_angle = pit_ * SCALE;
+                const double raw_yaw = _std_radian(yaw_ * SCALE * 10);
+                const double raw_pitch = pit_ * SCALE;
+                ds.raw_camera_yaw_angle = raw_yaw;
+                ds.raw_camera_pitch_angle = raw_pitch;
+                ds.camera_yaw_angle = yaw_filter.Push(raw_yaw);
+                ds.camera_pitch_angle = pitch_filter.Push(raw_pitch);
                 ds.camera_roll_angle = _std_radian(roll_ * SCALE - PI);
                 ds.color = read_buffer[15];
                 ds.go_back = read_buffer[16];
@@ -227,6 +279,13 @@ void SerialPort::Query(Data_Save &ds,const time_point &t){
         data_ahead_.camera_pitch_angle +
         alpha * (data_behind_.camera_pitch_angle -
                  data_ahead_.camera_pitch_angle);
+    ds.raw_camera_yaw_angle = interpolate_angle(
+        data_ahead_.raw_camera_yaw_angle,
+        data_behind_.raw_camera_yaw_angle);
+    ds.raw_camera_pitch_angle =
+        data_ahead_.raw_camera_pitch_angle +
+        alpha * (data_behind_.raw_camera_pitch_angle -
+                 data_ahead_.raw_camera_pitch_angle);
     ds.camera_roll_angle = interpolate_angle(
         data_ahead_.camera_roll_angle, data_behind_.camera_roll_angle);
 }

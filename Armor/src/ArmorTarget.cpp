@@ -132,15 +132,23 @@ void Aim::Resolve(const Armors &armors, double time)
     Eigen::MatrixXd score = GetScoreMat(armors, predicted);
     std::map<int, int> armor_match = m_match.GetMatch(score, 1, prior_status->number);
 
-    // Keep the model branch that is backed by the closest real observation.
-    // The planner can then avoid silently aiming at an unobserved synthetic plate.
+    // Keep the model branch backed by the observation with the smallest
+    // prediction residual.  The previous implementation selected the
+    // observation closest to the camera origin, which can switch the tracked
+    // armor index whenever a different plate happens to be nearer.  That
+    // index switch then makes the planner's model/observation check fail even
+    // though the target is still visible.
     double closest_observation = std::numeric_limits<double>::max();
     for(const auto &[detection_index, model_index] : armor_match){
         if(detection_index < 0 ||
-           detection_index >= static_cast<int>(armors.size())){
+           detection_index >= static_cast<int>(armors.size()) ||
+           model_index < 0 ||
+           model_index >= static_cast<int>(predicted.size())){
             continue;
         }
-        const double distance = armors[detection_index].abs_pose.norm();
+        const double distance = (
+            armors[detection_index].abs_pose -
+            predicted[model_index].abs_pose).norm();
         if(distance < closest_observation){
             closest_observation = distance;
             tracked_model_index = model_index;

@@ -547,6 +547,8 @@ int main(int argc, char **argv)
             status.camera_yaw_angle = tools::D2R(options.yaw_deg);
             status.camera_pitch_angle = tools::D2R(options.pitch_deg);
             status.camera_roll_angle = tools::D2R(options.roll_deg);
+            status.raw_camera_yaw_angle = status.camera_yaw_angle;
+            status.raw_camera_pitch_angle = status.camera_pitch_angle;
             status.armor_or_buff = 0;
             status.color = options.enemy_color;
             solver.UpdateStatus(status);

@@ -18,6 +18,25 @@
 #include "camera_profile.hpp"
 #include "State.h"
 
+struct ControlAngles {
+    double yaw_deg = 0.0;
+    double pitch_deg = 0.0;
+};
+
+ControlAngles DecodeControlAngles(const Data_Get& dg) {
+    const uint32_t x_u = (static_cast<uint32_t>(dg.raw_data[2]) << 24) |
+                         (static_cast<uint32_t>(dg.raw_data[3]) << 16) |
+                         (static_cast<uint32_t>(dg.raw_data[4]) << 8) |
+                         static_cast<uint32_t>(dg.raw_data[5]);
+    const uint32_t y_u = (static_cast<uint32_t>(dg.raw_data[6]) << 24) |
+                         (static_cast<uint32_t>(dg.raw_data[7]) << 16) |
+                         (static_cast<uint32_t>(dg.raw_data[8]) << 8) |
+                         static_cast<uint32_t>(dg.raw_data[9]);
+    return {
+        static_cast<double>(static_cast<int32_t>(x_u)) * 1e-4,
+        static_cast<double>(static_cast<int32_t>(y_u)) * 1e-4};
+}
+
 
 void drawAngleInfo(cv::Mat& img, const Data_Save& data, const Data_Get& dg) {
     cv::putText(img, cv::format("Y:%.1f P:%.1f R:%.1f", 
@@ -28,18 +47,9 @@ void drawAngleInfo(cv::Mat& img, const Data_Save& data, const Data_Get& dg) {
     cv::putText(img, cv::format("Mode:%s", AimStateMachine::Instance().ModeName()),
                 cv::Point(10, 60), cv::FONT_HERSHEY_SIMPLEX, 0.8, cv::Scalar(0, 255, 0), 2);
 
-    const uint32_t x_u = (static_cast<uint32_t>(dg.raw_data[2]) << 24) |
-                         (static_cast<uint32_t>(dg.raw_data[3]) << 16) |
-                         (static_cast<uint32_t>(dg.raw_data[4]) << 8) |
-                         static_cast<uint32_t>(dg.raw_data[5]);
-    const uint32_t y_u = (static_cast<uint32_t>(dg.raw_data[6]) << 24) |
-                         (static_cast<uint32_t>(dg.raw_data[7]) << 16) |
-                         (static_cast<uint32_t>(dg.raw_data[8]) << 8) |
-                         static_cast<uint32_t>(dg.raw_data[9]);
-    const int32_t x = static_cast<int32_t>(x_u);
-    const int32_t y = static_cast<int32_t>(y_u);
+    const auto command = DecodeControlAngles(dg);
     cv::putText(img, cv::format("dg x:%.4f y:%.4f id:%u f:%u fire:%u",
-                x * 1e-4, y * 1e-4,
+                command.yaw_deg, command.pitch_deg,
                 static_cast<unsigned>(dg.raw_data[17]),
                 static_cast<unsigned>(dg.raw_data[18]),
                 static_cast<unsigned>(dg.raw_data[19])),
@@ -232,6 +242,7 @@ int main()
         profile_display_ms += frame_display_ms;
 
         const auto frame_camera_stats = camera_->GetStats();
+        const auto command_angles = DecodeControlAngles(dg);
         camera_profile.Record(
             profile_frame_index++, frame_age_ms,
             frame_camera_query_ms, frame_serial_query_ms, frame_record_ms,
@@ -261,6 +272,12 @@ int main()
              frame_stage_profile.target_yaw_deg,
              frame_stage_profile.manage_yaw_deg,
              frame_stage_profile.observed_yaw_deg,
+             command_angles.yaw_deg,
+             command_angles.pitch_deg,
+             tools::R2D(ds.raw_camera_yaw_angle),
+             tools::R2D(ds.raw_camera_pitch_angle),
+             tools::R2D(ds.camera_yaw_angle),
+             tools::R2D(ds.camera_pitch_angle),
              frame_stage_profile.selection_offset_m,
              frame_stage_profile.model_observation_error_m,
              frame_safety_suppressed,

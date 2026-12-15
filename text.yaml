@@ -46,6 +46,9 @@ Track:
   # target-yaw direction, for a bounded horizontal search span.
   lost_search_span_deg: 10.0
   lost_search_speed_deg_s: 10.0
+  # Do not cancel an active reverse search because of one or two bad armor
+  # associations. Fire remains disabled while this grace period is used.
+  model_mismatch_grace_frames: 2
 
 Planer:
   max_yaw_acc: 100

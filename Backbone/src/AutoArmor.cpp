@@ -83,6 +83,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         has_last_tracking_yaw_ = false;
         last_motion_direction_ = 0;
         lost_search_active_ = false;
+        model_mismatch_streak_ = 0;
         prediction_blocked_ = false;
         last_mode_ = ds.armor_or_buff;
     }
@@ -194,6 +195,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     const auto handle_lost_frame = [&]() {
         tracking_frame_phase_ = 0;
         last_stage_profile_.tracking_frame_phase = 0;
+        model_mismatch_streak_ = 0;
         if (BeginLostSearch(ds) && SendLostSearch(ds, dg)) {
             safety_suppressed_ = true;
             last_stage_profile_.safety_suppressed = true;
@@ -390,9 +392,38 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             2, cv::LINE_AA);
     }
     if(!model_consistent){
-        // This is a safety mismatch, not a confirmed observer loss.  Do not
-        // emit a search command from this branch; the next frame will retry
-        // the active detection phase.
+        // A fresh observation that disagrees with the model is not an
+        // immediate confirmed target loss.  During an already active search,
+        // keep the bounded search alive for a couple of detection frames so
+        // one bad armor association cannot turn LostSearch into Lost.
+        if(!prediction_only && has_observation_debug){
+            ++model_mismatch_streak_;
+        }else{
+            model_mismatch_streak_ = 0;
+        }
+        const bool continue_search =
+            lost_search_active_ &&
+            model_mismatch_streak_ <= model_mismatch_grace_frames_ &&
+            SendLostSearch(ds, dg);
+        if(continue_search){
+            safety_suppressed_ = true;
+            last_stage_profile_.safety_suppressed = true;
+            last_stage_profile_.lost_search_active = true;
+            last_stage_profile_.lost_search_direction =
+                lost_search_direction_;
+            last_stage_profile_.lost_search_yaw_deg =
+                tools::R2D(lost_search_yaw_);
+            if(show){
+                cv::putText(
+                    img,
+                    cv::format("MISMATCH grace:%d/%d; continue search",
+                               model_mismatch_streak_,
+                               model_mismatch_grace_frames_),
+                    cv::Point(20, 305), cv::FONT_HERSHEY_SIMPLEX, 0.60,
+                    cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
+            }
+            return false;
+        }
         lost_search_active_ = false;
         safety_suppressed_ = true;
         last_stage_profile_.safety_suppressed = true;
@@ -408,6 +439,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         }
         return false;
     }
+    model_mismatch_streak_ = 0;
     const bool reacquired_after_search = lost_search_active_;
     lost_search_active_ = false;
     if(reacquired_after_search){
@@ -497,8 +529,13 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
 
     const int32_t yaw = static_cast<int32_t>(std::lround(
         (tools::R2D(lost_search_yaw_) + compensate_yaw) * 1e4));
+    // Search only in yaw.  Adding the normal pitch compensation to the
+    // measured pitch on every search frame creates a positive feedback loop:
+    // each new command asks for another +compensate_pitch above the angle just
+    // reached by the gimbal.  Valid model tracking still applies the normal
+    // compensation in Transmit().
     const int32_t pitch = static_cast<int32_t>(std::lround(
-        (tools::R2D(ds.camera_pitch_angle) + compensate_pitch) * 1e4));
+        tools::R2D(ds.camera_pitch_angle) * 1e4));
     // found=2 is the established non-fire search indication used by the
     // existing protocol.  No electrical-control code or fire flag changes.
     dg.Vision2Control(yaw, pitch, 0, 2, 0);
@@ -634,6 +671,11 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             track_node ? track_node["max_prediction_hold_s"] : YAML::Node{};
         max_prediction_hold_s_ = prediction_hold_node
             ? prediction_hold_node.as<double>() : 0.50;
+        const YAML::Node mismatch_grace_node =
+            track_node ? track_node["model_mismatch_grace_frames"]
+                       : YAML::Node{};
+        model_mismatch_grace_frames_ = mismatch_grace_node
+            ? mismatch_grace_node.as<int>() : 2;
         const YAML::Node search_span_node =
             track_node ? track_node["lost_search_span_deg"] : YAML::Node{};
         const YAML::Node search_speed_node =
@@ -652,6 +694,11 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
            max_prediction_hold_s_ <= 0.0){
             throw std::runtime_error(
                 "Track.max_prediction_hold_s must be finite and positive");
+        }
+        if(model_mismatch_grace_frames_ < 0 ||
+           model_mismatch_grace_frames_ > 10){
+            throw std::runtime_error(
+                "Track.model_mismatch_grace_frames must be between 0 and 10");
         }
         if(!std::isfinite(lost_search_span_deg_) ||
            lost_search_span_deg_ <= 0.0 ||

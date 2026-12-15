@@ -44,6 +44,8 @@ bool Player::read(cv::Mat & img, Data_Save & ds)
   ds.camera_yaw_angle = yaw;
   ds.camera_pitch_angle = pitch;
   ds.camera_roll_angle = roll;
+  ds.raw_camera_yaw_angle = yaw;
+  ds.raw_camera_pitch_angle = pitch;
   ds.go_back = go_back;
   ds.armor_or_buff = armor_or_buff;
   ds.color = color;
