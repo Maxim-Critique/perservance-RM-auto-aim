@@ -1,0 +1,28 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Run action (ROS2, build cwd)",
+            "type": "cppdbg",
+            "request": "launch",
+            "program": "/bin/bash",
+            "args": [
+                "-lc",
+                "source /opt/ros/humble/setup.bash && exec \"${workspaceFolder}/build/action\""
+            ],
+            "cwd": "${workspaceFolder}/build",
+            "stopAtEntry": false,
+            "externalConsole": false,
+            "preLaunchTask": "Build action (ROS2)",
+            "MIMode": "gdb",
+            "miDebuggerPath": "/usr/bin/gdb",
+            "setupCommands": [
+                {
+                    "description": "Enable GDB pretty printing",
+                    "text": "-enable-pretty-printing",
+                    "ignoreFailures": true
+                }
+            ]
+        }
+    ]
+}
