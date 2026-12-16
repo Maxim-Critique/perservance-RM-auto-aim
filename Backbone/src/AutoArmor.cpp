@@ -62,6 +62,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     last_detection_ran_ = false;
     last_prediction_only_ = false;
     last_prediction_age_s_ = 0.0;
+    fire_suppressed_by_model_ = false;
     last_stage_profile_ = StageProfile{};
     last_stage_profile_.control_profile = control_profile_;
     last_stage_profile_.command_yaw_rate_limit_deg_s =
@@ -91,7 +92,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         tracking_frame_phase_ = 0;
         ResetTrackingMotion();
         has_last_command_ = false;
-        lost_search_active_ = false;
+        EndLostSearch();
         model_mismatch_streak_ = 0;
         prediction_blocked_ = false;
         last_mode_ = ds.armor_or_buff;
@@ -233,7 +234,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             }
             return;
         }
-        lost_search_active_ = false;
+        EndLostSearch();
         safety_suppressed_ = true;
         last_stage_profile_.safety_suppressed = true;
         if(show){
@@ -305,11 +306,16 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     double observed_yaw = 0.0;
     double model_observation_error =
         std::numeric_limits<double>::infinity();
+    Eigen::Vector3d observed_pose = Eigen::Vector3d::Constant(
+        std::numeric_limits<double>::quiet_NaN());
+    Eigen::Vector3d selected_model_pose = Eigen::Vector3d::Constant(
+        std::numeric_limits<double>::quiet_NaN());
     const Armors current_model_armors = model->GetArmors(0.0);
     if(plan.valid && plan.selected_index >= 0 &&
        plan.selected_index < static_cast<int>(current_model_armors.size())){
         const Armor &selected_model = current_model_armors[
             static_cast<size_t>(plan.selected_index)];
+        selected_model_pose = selected_model.abs_pose;
         const auto observed = std::min_element(
             armors_.begin(), armors_.end(),
             [&](const Armor &lhs, const Armor &rhs) {
@@ -321,6 +327,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         if(observed != armors_.end()){
             observed_yaw = std::atan2(
                 observed->abs_pose.y(), observed->abs_pose.x());
+            observed_pose = observed->abs_pose;
             model_observation_error =
                 (selected_model.abs_pose - observed->abs_pose).norm();
             has_observation_debug = std::isfinite(model_observation_error);
@@ -329,18 +336,61 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     last_stage_profile_.observed_yaw_deg = tools::R2D(observed_yaw);
     last_stage_profile_.model_observation_error_m =
         std::isfinite(model_observation_error) ? model_observation_error : 0.0;
+    const bool prediction_geometry_valid = plan.valid &&
+        plan.selected_index >= 0 &&
+        std::isfinite(last_prediction_age_s_) &&
+        last_prediction_age_s_ <= max_prediction_hold_s_;
+    // Keep the command path alive for a finite, real observation even when
+    // the EKF/model position differs by the small amount expected during
+    // rapid pitch motion.  A much wider command gate still rejects a gross
+    // association error; the tighter configured gate remains fire-only.
     const bool model_consistent = prediction_only
-        ? plan.valid && plan.selected_index >= 0 &&
-          std::isfinite(last_prediction_age_s_) &&
-          last_prediction_age_s_ <= max_prediction_hold_s_
+        ? prediction_geometry_valid
+        : has_observation_debug &&
+          model_observation_error <= max_command_model_observation_error_m;
+    const bool fire_model_consistent = prediction_only
+        ? prediction_geometry_valid
         : has_observation_debug &&
           model_observation_error <= max_model_observation_error_m;
+    // When the EKF model is stale but the current PnP observation is still
+    // close enough to be accepted for tracking, replace only the vertical
+    // geometry with the observed plate.  The planner's ballistic correction
+    // is retained, while a stale model can no longer command a pitch tens of
+    // degrees away from the plate and make the robot appear yaw-only.
+    bool direct_pitch_fallback = false;
+    if(!prediction_only && has_observation_debug &&
+       model_observation_error > max_model_observation_error_m &&
+       model_observation_error <= max_command_model_observation_error_m &&
+       observed_pose.allFinite() && selected_model_pose.allFinite()){
+        const double observed_range = std::hypot(
+            observed_pose.x(), observed_pose.y());
+        const double model_range = std::hypot(
+            selected_model_pose.x(), selected_model_pose.y());
+        if(observed_range > 1e-4 && model_range > 1e-4){
+            const double model_geometric_pitch = std::atan2(
+                selected_model_pose.z(), model_range);
+            const double observed_geometric_pitch = std::atan2(
+                observed_pose.z(), observed_range);
+            const double ballistic_pitch_offset =
+                gimbal_angle.target_pitch - model_geometric_pitch;
+            const double direct_target_pitch =
+                observed_geometric_pitch + ballistic_pitch_offset;
+            if(std::isfinite(direct_target_pitch) &&
+               std::abs(direct_target_pitch) < tools::D2R(89.0)){
+                gimbal_angle.target_pitch = direct_target_pitch;
+                last_stage_profile_.target_pitch_deg =
+                    tools::R2D(direct_target_pitch);
+                direct_pitch_fallback = true;
+            }
+        }
+    }
+    fire_suppressed_by_model_ = !fire_model_consistent;
     const auto yaw_error_deg = [&](double desired_yaw) {
         return std::abs(tools::R2D(_std_radian(
             desired_yaw + tools::D2R(compensate_yaw) -
             ds.camera_yaw_angle)));
     };
-    const bool fire_condition_met = model_consistent && plan.valid &&
+    const bool fire_condition_met = fire_model_consistent && plan.valid &&
         plan.ballistic_solvable &&
         yaw_error_deg(gimbal_angle.target_yaw) < 1.5 &&
         yaw_error_deg(gimbal_angle.manage_yaw) < 1.5 &&
@@ -395,9 +445,15 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             if(!model_consistent){
                 cv::putText(
                     img,
-                    "COMMAND SUPPRESSED: MODEL/OBSERVATION MISMATCH",
+                    "COMMAND SUPPRESSED: GROSS MODEL/OBSERVATION MISMATCH",
                     cv::Point(20, 245), cv::FONT_HERSHEY_SIMPLEX, 0.65,
                     cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+            }
+            if(direct_pitch_fallback){
+                cv::putText(
+                    img, "PITCH FROM FRESH PNP OBSERVATION",
+                    cv::Point(20, 335), cv::FONT_HERSHEY_SIMPLEX, 0.60,
+                    cv::Scalar(0, 165, 255), 2, cv::LINE_AA);
             }
         }
         const bool simulated_fire_field =
@@ -457,7 +513,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             }
             return false;
         }
-        lost_search_active_ = false;
+        EndLostSearch();
         safety_suppressed_ = true;
         last_stage_profile_.safety_suppressed = true;
         static time_point last_warning{};
@@ -465,16 +521,16 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
            std::chrono::duration<double>(
                ds.timestamp - last_warning).count() >= 1.0){
             tools::logger()->warn(
-                "Suppress aim command: model-observation error {:.3f} m exceeds {:.3f} m",
+                "Suppress aim command: model-observation error {:.3f} m exceeds command gate {:.3f} m",
                 model_observation_error,
-                max_model_observation_error_m);
+                max_command_model_observation_error_m);
             last_warning = ds.timestamp;
         }
         return false;
     }
     model_mismatch_streak_ = 0;
     const bool reacquired_after_search = lost_search_active_;
-    lost_search_active_ = false;
+    EndLostSearch();
     if(reacquired_after_search){
         // Do not treat the bounded recovery sweep itself as target motion.
         // Start a fresh direction history from the first reacquired frame.
@@ -599,6 +655,17 @@ void AutoArmor::ResetTrackingMotion()
     last_motion_direction_ = 0;
 }
 
+void AutoArmor::EndLostSearch()
+{
+    lost_search_active_ = false;
+    lost_search_direction_ = 0;
+    lost_search_last_omega_rad_s_ = 0.0;
+    lost_search_motion_valid_ = false;
+    lost_search_start_time_ = time_point{};
+    lost_search_last_update_time_ = time_point{};
+    lost_search_sweep_count_ = 0;
+}
+
 int AutoArmor::DetermineLostSearchDirection() const
 {
     int motion_direction = 0;
@@ -631,6 +698,7 @@ bool AutoArmor::BeginLostSearch(const Data_Save &ds)
         ? ds.timestamp : last_tracking_timestamp_;
     lost_search_last_update_time_ = lost_search_start_time_;
     lost_search_last_omega_rad_s_ = 0.0;
+    lost_search_sweep_count_ = 0;
     lost_search_active_ = true;
     return true;
 }
@@ -657,6 +725,7 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
     dt_s = std::clamp(dt_s, 0.0, 0.10);
 
     const bool adaptive = lost_search_motion_valid_ &&
+        std::abs(lost_search_tangent_speed_mps_) >= 0.02 &&
         elapsed_s <= lost_search_adaptive_duration_s_ &&
         lost_search_radial_distance_m_ > 1e-6;
     double omega = 0.0;
@@ -695,7 +764,19 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
 
     const double offset_deg = std::abs(tools::R2D(WrapYaw(
         lost_search_yaw_ - lost_search_origin_yaw_)));
-    if(offset_deg >= lost_search_span_deg_) return false;
+    if(offset_deg >= lost_search_span_deg_){
+        // A stationary target has no motion sign.  Give the bounded search
+        // one opposite-side pass instead of stopping after the first 10°;
+        // EndLostSearch() still prevents the old endless re-start loop.
+        if(lost_search_sweep_count_ >= 1 || elapsed_s >= lost_search_timeout_s_){
+            return false;
+        }
+        ++lost_search_sweep_count_;
+        lost_search_direction_ = -lost_search_direction_;
+        lost_search_yaw_ = lost_search_origin_yaw_;
+        lost_search_last_omega_rad_s_ = 0.0;
+        lost_search_last_update_time_ = ds.timestamp;
+    }
 
     double command_yaw_deg = tools::R2D(lost_search_yaw_) + compensate_yaw;
     double command_pitch_deg = tools::R2D(ds.camera_pitch_angle);
@@ -704,8 +785,12 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
         command_yaw_deg, command_pitch_deg);
     const int32_t yaw = static_cast<int32_t>(std::lround(
         command_yaw_deg * 1e4));
-    // Search only in yaw. Adding normal pitch compensation to the measured
-    // pitch on every search frame creates a positive feedback loop.
+    // Search only in yaw.  Do not pass the previous target pitch through the
+    // generic slew limiter: doing so re-sends a stale pitch for several
+    // frames and was the source of the observed vertical jumps during loss.
+    // The measured (filtered) pitch is the hold target while searching.
+    command_pitch_deg = tools::R2D(ds.camera_pitch_angle);
+    last_command_pitch_deg_ = command_pitch_deg;
     const int32_t pitch = static_cast<int32_t>(std::lround(
         command_pitch_deg * 1e4));
     // found=2 is the established non-fire search indication used by the
@@ -790,7 +875,8 @@ void AutoArmor::Transmit(const Gimbal_Angle &gimbal_angle,const Data_Save &ds,Da
         tools::R2D(gimbal_angle.target_pitch - ds.camera_pitch_angle) +
         compensate_pitch) < 1.5;
     const auto &plan = planner_ptr->GetDebugInfo();
-    bool fire_delta = enable_fire && plan.valid && plan.ballistic_solvable &&
+    bool fire_delta = enable_fire && !fire_suppressed_by_model_ &&
+        plan.valid && plan.ballistic_solvable &&
         target_yaw_aligned && command_yaw_aligned && pitch_delta;
     dg.Vision2Control(yaw,pitch,m_aim_id,1,fire_delta);
     
@@ -885,10 +971,19 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             config["Planer"]["max_model_observation_error_m"];
         max_model_observation_error_m = max_model_error_node
             ? max_model_error_node.as<double>() : 0.15;
+        const YAML::Node max_command_model_error_node =
+            config["Planer"]["max_command_model_observation_error_m"];
+        max_command_model_observation_error_m = max_command_model_error_node
+            ? max_command_model_error_node.as<double>() : 0.75;
         if(!std::isfinite(max_model_observation_error_m) ||
            max_model_observation_error_m <= 0.0){
             throw std::runtime_error(
                 "Planer.max_model_observation_error_m must be positive");
+        }
+        if(!std::isfinite(max_command_model_observation_error_m) ||
+           max_command_model_observation_error_m < max_model_observation_error_m){
+            throw std::runtime_error(
+                "Planer.max_command_model_observation_error_m must be finite and no smaller than the fire gate");
         }
         const YAML::Node track_node = config["Track"];
         const YAML::Node cycle_frames_node =
@@ -1003,7 +1098,7 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
         }
         const YAML::Node control_node = config["Control"];
         std::string profile = control_node && control_node["profile"]
-            ? control_node["profile"].as<std::string>() : "auto";
+            ? control_node["profile"].as<std::string>() : "stable";
         std::transform(profile.begin(), profile.end(), profile.begin(),
                        [](unsigned char c) { return static_cast<char>(
                            std::tolower(c)); });
@@ -1013,9 +1108,15 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             control_profile_ = 2;
         }else if(profile == "auto" || profile == "neutral"){
             control_profile_ = 0;
+        }else if(profile == "stable" || profile == "safe" ||
+                 profile == "safe_stable" || profile == "wen"){
+            // This is deliberately a host-only fallback.  The current USB
+            // protocol has no remote-switch field, so this profile must not
+            // infer or depend on a possibly stale H7 gear state.
+            control_profile_ = 3;
         }else{
             throw std::runtime_error(
-                "Control.profile must be auto, A/gear_a or B/gear_b");
+                "Control.profile must be stable, auto, A/gear_a or B/gear_b");
         }
         const YAML::Node yaw_rate_node = control_node
             ? control_node["command_yaw_rate_deg_s"] : YAML::Node{};
@@ -1025,6 +1126,10 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             ? control_node["gear_a_pitch_rate_deg_s"] : YAML::Node{};
         const YAML::Node gear_b_pitch_node = control_node
             ? control_node["gear_b_pitch_rate_deg_s"] : YAML::Node{};
+        const YAML::Node stable_yaw_node = control_node
+            ? control_node["stable_yaw_rate_deg_s"] : YAML::Node{};
+        const YAML::Node stable_pitch_node = control_node
+            ? control_node["stable_pitch_rate_deg_s"] : YAML::Node{};
         command_yaw_rate_limit_deg_s_ = yaw_rate_node
             ? yaw_rate_node.as<double>() : 240.0;
         command_pitch_rate_limit_deg_s_ = pitch_rate_node
@@ -1033,6 +1138,11 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             command_pitch_rate_limit_deg_s_ = gear_a_pitch_node.as<double>();
         }else if(control_profile_ == 2 && gear_b_pitch_node){
             command_pitch_rate_limit_deg_s_ = gear_b_pitch_node.as<double>();
+        }else if(control_profile_ == 3){
+            command_yaw_rate_limit_deg_s_ = stable_yaw_node
+                ? stable_yaw_node.as<double>() : 150.0;
+            command_pitch_rate_limit_deg_s_ = stable_pitch_node
+                ? stable_pitch_node.as<double>() : 90.0;
         }
         if(!std::isfinite(command_yaw_rate_limit_deg_s_) ||
            command_yaw_rate_limit_deg_s_ <= 0.0 ||

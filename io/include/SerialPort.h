@@ -29,6 +29,10 @@ private:
     const char *file_name_;
     int buadrate_;
     bool DEBUG_SERIAL;
+    // The read thread may reconnect while the action thread sends a frame.
+    // Protect the descriptor so a reconnect cannot leave either path blocked
+    // on a stale/closed descriptor.
+    mutable std::mutex fd_mutex_;
     Data_Save data_ahead_, data_behind_;
     bool has_valid_sample_ = false;
     std::chrono::steady_clock::time_point last_receive_time_;  // 看门狗：上次收到数据的时间

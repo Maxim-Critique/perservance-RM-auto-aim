@@ -57,27 +57,36 @@ Track:
   lost_search_max_rate_deg_s: 90.0
   lost_search_max_accel_deg_s2: 360.0
   lost_search_adaptive_duration_s: 0.80
-  lost_search_timeout_s: 1.50
+  # Two bounded 10° passes (outward and return) give a stationary target a
+  # chance to re-enter the image without recreating the old endless spin.
+  lost_search_timeout_s: 2.50
   # Do not cancel an active reverse search because of one or two bad armor
   # associations. Fire remains disabled while this grace period is used.
   model_mismatch_grace_frames: 2
 
 # The current 21-byte USB feedback frame does not contain the remote switch
 # position/Gimbal_Mode, so the profile is explicit until the firmware protocol
-# is extended. Use A/gear_a for the fast step-like mode, B/gear_b for the
-# smoother laggy mode, or auto for neutral limits.
+# is extended. The host-side stable profile is the default and does not
+# depend on the electrical-control firmware's remote switch. Use A/gear_a for
+# the fast step-like mode, B/gear_b for the smoother laggy mode, or auto for
+# neutral limits. The profile value is logged as 3/1/2/0 respectively.
 Control:
-  profile: auto
+  profile: stable
   command_yaw_rate_deg_s: 240.0
   command_pitch_rate_deg_s: 180.0
   gear_a_pitch_rate_deg_s: 60.0
   gear_b_pitch_rate_deg_s: 180.0
+  # Conservative host-side fallback used when the H7 switch/mode is unknown
+  # or the electrical-control code is not trustworthy.
+  stable_yaw_rate_deg_s: 150.0
+  stable_pitch_rate_deg_s: 90.0
 
 Planer:
   max_yaw_acc: 100
-  # Suppress a control target if the selected model plate no longer agrees
-  # with a real observation. Normal static tracking should be below ~0.05 m.
+  # Tight gate for the fire request. Tracking uses the wider command gate
+  # below so normal EKF/PnP latency does not collapse into yaw-only search.
   max_model_observation_error_m: 0.15
+  max_command_model_observation_error_m: 0.75
   # true: follow the model armor matched to a real detection;
   # false: legacy behavior, always choose the nearest synthetic armor.
   prefer_tracked_armor: true

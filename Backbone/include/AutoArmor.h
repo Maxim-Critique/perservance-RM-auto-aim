@@ -44,7 +44,10 @@ public:
         int lost_search_direction = 0;
         double lost_search_yaw_deg = 0.0;
         // Three-second motion summary used by adaptive lost-target search.
-        int control_profile = 0;  // 0=auto, 1=gear A, 2=gear B
+        // 0=auto, 1=gear A, 2=gear B, 3=host-side stable profile.
+        // The stable profile is independent of the remote switch because the
+        // current USB feedback frame does not carry Gimbal_Mode.
+        int control_profile = 3;
         double radial_distance_m = 0.0;
         double radial_distance_avg_3s_m = 0.0;
         double tangent_speed_mps = 0.0;
@@ -97,6 +100,10 @@ private:
         const time_point &timestamp);
     MotionSummary SummarizeTrackingMotion(const time_point &timestamp) const;
     void ResetTrackingMotion();
+    // End a bounded lost-target search and invalidate its seed.  This must not
+    // clear the three-second tracking history: that history is the input to
+    // the next reverse-search seed.
+    void EndLostSearch();
     int DetermineLostSearchDirection() const;
     bool BeginLostSearch(const Data_Save &ds);
     bool SendLostSearch(const Data_Save &ds, Data_Get &dg);
@@ -122,7 +129,12 @@ private:
     bool enable_fire = false;                         // 实验阶段是否允许视觉请求发射
     bool fire_simulation = true;                      // 只在画面显示开火条件，不发送真实开火
     bool safety_suppressed_ = false;                  // 硬故障时禁止状态机复用旧指令
-    double max_model_observation_error_m = 0.15;      // 超限时抑制错误模型指令
+    // A tight observation gate is for the fire request only.  Tracking must
+    // tolerate normal EKF/PnP latency and close-range depth error; otherwise
+    // a valid target is downgraded to yaw-only lost-search output.
+    double max_model_observation_error_m = 0.15;
+    double max_command_model_observation_error_m = 0.75;
+    bool fire_suppressed_by_model_ = false;
     int m_aim_id = 0;                                 // 识别的ID
     int last_mode_ = 0;                               // 上一次的模式，用于检测模式切换
     int redetect_cycle_frames_ = 6;
@@ -163,17 +175,18 @@ private:
     double lost_search_max_rate_deg_s_ = 90.0;
     double lost_search_max_accel_deg_s2_ = 360.0;
     double lost_search_adaptive_duration_s_ = 0.80;
-    double lost_search_timeout_s_ = 1.50;
+    double lost_search_timeout_s_ = 2.50;
     double lost_search_last_omega_rad_s_ = 0.0;
     double lost_search_radial_distance_m_ = 0.0;
     double lost_search_tangent_speed_mps_ = 0.0;
     bool lost_search_motion_valid_ = false;
+    int lost_search_sweep_count_ = 0;
 
     // The current USB feedback protocol does not expose the remote switch
     // position/Gimbal_Mode. Keep the selected electrical-control profile
-    // explicit and log it; "auto" is a neutral safe profile until the
-    // firmware protocol is extended.
-    int control_profile_ = 0;
+    // explicit and log it.  Profile 3 is a host-side conservative fallback:
+    // it does not depend on the electrical-control firmware's switch state.
+    int control_profile_ = 3;
     double command_yaw_rate_limit_deg_s_ = 240.0;
     double command_pitch_rate_limit_deg_s_ = 180.0;
     bool has_last_command_ = false;

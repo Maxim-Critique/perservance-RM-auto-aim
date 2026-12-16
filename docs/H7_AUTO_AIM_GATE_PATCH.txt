@@ -1,0 +1,32 @@
+H7 firmware follow-up required
+================================
+
+The PC side can transmit valid yaw/pitch commands, but the local H7 firmware
+currently selects Gimbal_Front_Auto_Aim/Gimbal_Omni_Auto_Aim only when both
+Can_open_trigger == pdTRUE and Fri_watchdog < 100.  Those are shooting/friction
+watchdogs, not gimbal-tracking permissions.  With the launcher electronics
+disabled, this gate can leave the robot in the RC mode: yaw may appear to move
+from RC input while pitch never consumes Auto_aim.pitch.
+
+File (legacy-encoded firmware project):
+  H7_sentry - 直驱yaw - 副本/H7_sentry - 直驱yaw - 副本/gimbal/Gimbal_task/gimbal_task.c
+
+In Gimbal_Control(), change both auto-mode conditions as follows:
+
+  found == 2 && yaw != 0 && Lost_Auto_Aim == pdFALSE && SCAN_PERMISSION == 0
+  found == 1           && Lost_Auto_Aim == pdFALSE && SCAN_PERMISSION == 0
+
+Remove only the Can_open_trigger and Fri_watchdog clauses from these two
+conditions.  Keep the fire permission in the shooting task; this change only
+allows the gimbal to follow vision when firing is unavailable.
+
+In Gimbal_task(), make the motor-output condition also true for
+Gimbal_Front_Auto_Aim, Gimbal_Omni_Auto_Aim, and Gimbal_Back_Auto_Aim.  This is
+needed when referee game_progress is not 4 and the RC switches are in the
+zero-force combination.  Do not remove Error_Check() or the shooting-task
+fire interlock.
+
+After flashing H7, verify that a received frame with found=1 and a nonzero
+pitch changes Gimbal.Pitch.Target_angle, and that the pitch feedback in the PC
+log follows it.  The 21-byte protocol has no remote-switch/mode field, so the
+PC cannot infer the user's A/B switch position by itself.

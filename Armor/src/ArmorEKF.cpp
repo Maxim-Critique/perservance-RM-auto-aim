@@ -278,15 +278,17 @@ void ExtendedKalmanFilter::NIS(std::tuple<Eigen::VectorXd, Eigen::MatrixXd, Eige
     if (nis_history_.size() > nis_window) {
         nis_history_.pop_front();
     }
-    // 快速统计超过次数
-    size_t exceed_count = 0;
-    for (bool result : nis_history_) {
-        exceed_count += result ? 1 : 0;
-        if (exceed_count >= nis_threshold_count) {
+    // Require consecutive outliers.  Counting arbitrary outliers in the
+    // whole 15-frame window made a few normal close-range/PnP residuals add
+    // up over time and reset an otherwise stable target.  That reset is what
+    // produced the observed several-second pause followed by a fresh sweep.
+    if (nis_history_.size() >= nis_threshold_count) {
+        const auto first = nis_history_.end() -
+            static_cast<std::ptrdiff_t>(nis_threshold_count);
+        if (std::all_of(first, nis_history_.end(),
+                        [](bool result){ return result; })) {
             is_lost = true;
-            break;
         }
-        
     }
 }
 

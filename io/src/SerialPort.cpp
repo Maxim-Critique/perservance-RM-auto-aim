@@ -105,11 +105,14 @@ SerialPort::SerialPort(const char *filename):queue_(5000),file_name_(filename),b
     data_behind_.timestamp = std::chrono::steady_clock::now();
     last_receive_time_ = std::chrono::steady_clock::now();
     serial_quit = false;
-    fd = open(file_name_, O_RDWR | O_NOCTTY | O_SYNC);
-    last_fd = fd;
-    if (fd != -1) {
-        fcntl(fd, F_SETFL, 0);
-        configure_serial(fd);  
+    {
+        std::lock_guard<std::mutex> lock(fd_mutex_);
+        fd = open(file_name_, O_RDWR | O_NOCTTY | O_SYNC);
+        last_fd = fd;
+        if (fd != -1) {
+            fcntl(fd, F_SETFL, 0);
+            configure_serial(fd);
+        }
     }
     read_data();
 }
@@ -123,12 +126,13 @@ SerialPort::~SerialPort(){
 // 重启函数
 void SerialPort::restart_serial(void)
 {
-    close(fd);
+    std::lock_guard<std::mutex> lock(fd_mutex_);
+    if (fd >= 0) close(fd);
     fd = open(file_name_, O_RDWR | O_NOCTTY | O_SYNC);
     last_fd = fd;
     if (fd != -1) {
         fcntl(fd, F_SETFL, 0);
-        configure_serial(fd);  
+        configure_serial(fd);
     }
 }
 
@@ -142,22 +146,36 @@ void SerialPort::read_data()
         std::vector<unsigned char> stream_buffer;
         stream_buffer.reserve(FEEDBACK_FRAME_SIZE * 4);
         int error_count = 0;
+        auto last_timeout_log = std::chrono::steady_clock::time_point{};
         while(!serial_quit){     
             // 使用poll非阻塞检查
             struct pollfd fds[1];
-            fds[0].fd = fd;
+            {
+                std::lock_guard<std::mutex> lock(fd_mutex_);
+                fds[0].fd = fd;
+            }
             fds[0].events = POLLIN;
             
             if (poll(fds, 1, 1) <= 0) {
                 if (std::chrono::steady_clock::now() - last_receive_time_ > std::chrono::seconds(5)) {
-                    tools::logger()->error("Serial timeout: no data received for 5 seconds, exiting.");
-                    std::exit(1);
+                    const auto now = std::chrono::steady_clock::now();
+                    if (last_timeout_log.time_since_epoch().count() == 0 ||
+                        now - last_timeout_log >= std::chrono::seconds(5)) {
+                        tools::logger()->warn(
+                            "Serial timeout: no feedback for 5 seconds; keeping the last sample");
+                        last_timeout_log = now;
+                    }
                 }
                 continue;
             }
             
+            // Keep the descriptor used by read identical to the one that was
+            // polled.  A reconnect may replace fd between iterations; using
+            // the shared member here could read from a newly opened port even
+            // though poll() reported readiness for the old descriptor.
+            const int active_fd = fds[0].fd;
             unsigned char chunk[FEEDBACK_FRAME_SIZE * 4];
-            const long bytes_read = ::read(fd, chunk, sizeof(chunk));
+            const long bytes_read = ::read(active_fd, chunk, sizeof(chunk));
             
             if (bytes_read <= 0) {
                 if (++error_count > 5) {
@@ -248,13 +266,24 @@ void SerialPort::read_data()
 
 void SerialPort::Query(Data_Save &ds,const time_point &t){
     if(!has_valid_sample_){
-        queue_.pop(data_behind_);
+        // Never let a missing feedback packet stop image acquisition.  The
+        // old blocking pop() here was the source of multi-second UI/gimbal
+        // freezes whenever the electrical controller paused its telemetry.
+        if(!queue_.pop_for(data_behind_, std::chrono::milliseconds(0))){
+            ds = Data_Save{};
+            ds.timestamp = t;
+            return;
+        }
         data_ahead_ = data_behind_;
         has_valid_sample_ = true;
     }
     while(data_behind_.timestamp <= t){
         data_ahead_ = data_behind_;
-        queue_.pop(data_behind_);
+        // Consume only samples that are already available.  If the newest
+        // feedback is older than the camera frame, interpolate to the newest
+        // sample (alpha=0.5 with a zero span) instead of waiting indefinitely
+        // for a future packet.
+        if(!queue_.pop_for(data_behind_, std::chrono::milliseconds(0))) break;
     }
     ds.timestamp = t;
     ds.color = data_behind_.color;
@@ -292,21 +321,41 @@ void SerialPort::Query(Data_Save &ds,const time_point &t){
 
 void SerialPort::SendData(const struct Data_Get &data)
 {
-    if (data.size != write(fd, data.raw_data, data.size))
-    {
-
-        if (DEBUG_SERIAL == true)
+    std::size_t sent = 0;
+    bool ok = true;
+    while(sent < static_cast<std::size_t>(data.size)){
+        int active_fd;
         {
-            tools::logger()->info("!!! send data failure !!!{},restart fd{}",fd,fd) ;
+            std::lock_guard<std::mutex> lock(fd_mutex_);
+            active_fd = fd;
+        }
+        if(active_fd < 0){
+            ok = false;
+            break;
+        }
+        struct pollfd write_fd{active_fd, POLLOUT, 0};
+        if(poll(&write_fd, 1, 20) <= 0 ||
+           !(write_fd.revents & POLLOUT)){
+            ok = false;
+            break;
+        }
+        const ssize_t written = ::write(
+            active_fd, data.raw_data + sent,
+            static_cast<std::size_t>(data.size) - sent);
+        if(written <= 0){
+            ok = false;
+            break;
+        }
+        sent += static_cast<std::size_t>(written);
+    }
+
+    if(!ok){
+        if (DEBUG_SERIAL == true){
+            tools::logger()->warn("serial send timeout/error; reconnecting");
         }
         restart_serial();
-    }
-    else
-    {
-        if (DEBUG_SERIAL == true)
-        {
-            tools::logger()->info("!!! send data success !!!{}",fd);
-        }
+    } else if (DEBUG_SERIAL == true){
+        tools::logger()->info("!!! send data success !!!{}",fd);
     }
 }
 }
