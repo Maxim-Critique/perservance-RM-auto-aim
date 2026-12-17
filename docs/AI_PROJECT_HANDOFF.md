@@ -13,8 +13,25 @@
 - 当前 `text.yaml` 的权威值包括：`Algorithm.backend=peer`、`USBCamera.enabled=false`、`Control.profile=stable`（内部 profile 3）、`Runtime.max_loop_hz=0.0`（0 表示不限频）、`Camera.frame_rate=165.0`、`Control.command_slew_max_interval_s=0.05`、`Aim.hit_circle_radius_m=0.03`、`Aim.armor_tolerance_radius_m=0.06`、`Aim.max_preview_point_step_m=0.08`、`Transmit.enable_fire=true`、`Transmit.fire_simulation=true`。旧章节中写 `Transmit.enable_fire=false` 的地方均以此覆盖；射击行为仍需遵守 H7 安全门控，不得擅自绕过。
 - 当前主机不能识别用户命名的甲/乙拨片组合：21 字节协议没有遥控器拨片/Gimbal_Mode 字段。H7 门控、PID、pitch 输出和模式切换建议只记录在 `docs/电控待修改记录_2026-12-16.txt`，本仓库没有修改 H7 源码。
 - 12/14 的旧 camera profile 没有 command 角度列，不能直接证明当日线缆跳变；12/16 21:48 的日志存在 `vision_ms≈1204.5 ms` 的视觉长阻塞。中值滤波 raw/median 平均差小于约 0.2°，不是 20–80° 命令跳变的主因。
-- 12/16 下午与晚间的帧率差异已分段核对：下午 action loop 约 95–103 FPS、相机捕获约 160–165 FPS；晚间 action loop 与相机捕获均约 24 FPS，`camera_query_ms` 约 12–14 ms，而 `vision_ms` 仅约 1–3 ms、显示约 6 ms。晚间下降首先发生在相机输出，不是命中容差/预瞄点几何计算导致。此前 `HikRobot` 忽略配置的 VID:PID、只打开枚举第一个设备，并且只调用旧 `MV_CC_SetFrameRate` 且不检查结果；本轮已改为按 VID:PID 选择设备、关闭触发模式、启用 `AcquisitionFrameRate`、读取 `ResultingFrameRate`、使用最新帧策略。需在 Ubuntu/实机查看启动日志确认实际结果。
+- 12/16 下午与晚间的帧率差异已分段核对：下午 action loop 约 95–103 FPS、相机捕获约 160–165 FPS；晚间 action loop 与相机捕获均约 24 FPS，`camera_query_ms` 约 12–14 ms，而 `vision_ms` 仅约 1–3 ms、显示约 6 ms。晚间下降首先发生在相机输出，不是命中容差/预瞄点几何计算导致。此前 `HikRobot` 忽略配置的 VID:PID、只打开枚举第一个设备，并且只调用旧 `MV_CC_SetFrameRate` 且不检查结果；本轮已改为按 VID:PID 选择设备、关闭触发模式、同时设置新旧帧率 API、启动抓流后读取 `ResultingFrameRate`，并取消可能限速的强制两节点/LatestImagesOnly策略（主机一槽队列仍丢弃旧帧）。需在 Ubuntu/实机查看启动日志确认实际结果。
 - 版本同步时使用 `userfork`，不要照抄下文旧的 `git push origin HEAD`。不经用户明确授权，不自动 commit/push。
+
+### 2026-12-17 相机帧率回落复核
+
+- 12/14 的 camera profile version 3 有效 action loop 为约 100 FPS（例如
+  `16-14-42` 为 5949 行/约 59.3 s）；12/17 version 8 的四份记录只有约
+  23.3--24.2 FPS，`capture_get_avg_ms` 约 40.9 ms，视觉/AutoAim 仍约 2--3 ms。
+  `captured_frames` 与 `queried_frames` 基本同步、覆盖率接近零，因此不是
+  识别变慢或主机队列积压，而是相机 SDK/USB 链路本身只产生约 24 FPS。
+- 12/17 记录中每分钟有 562--718 次 `CAMERA_TIMEOUT`；这与 USB2 有效带宽
+  承载 1440x1080 Bayer8 的约 24 FPS 上限相符。VMware 配置存在 speed=2 的
+  USB hub；实机/虚拟机必须把主相机连接到 USB3/xHCI 的 speed=4 端口，不能
+  只在视觉代码中调参解决物理带宽限制。
+- `io/src/hikrobot.cpp` 现同时调用旧 `MV_CC_SetFrameRate` 和
+  `AcquisitionFrameRate`，保留 TriggerMode=Off 的数值回退；取消强制两节点
+  `LatestImagesOnly` 策略，启动抓流后重新读取 `ResultingFrameRate`，并在
+  SDK 采集线程每 60 帧记录实测 FPS。若仍低于请求值的 80%，日志会明确提示
+  VMware USB3、线缆、曝光和 ROI，而不是误判为神经网络耗时。
 
 ## 基线
 
@@ -138,7 +155,7 @@
 ### 2026-12-17 晚间帧率根因与相机初始化修复（当前未编译）
 
 - 12/16 下午日志约 95–103 FPS，捕获约 160–165 FPS；晚间日志捕获和主循环均约 24 FPS，`camera_query_ms` 约 12–14 ms，而 `vision_ms` 约 1–3 ms、显示约 6 ms。因此晚间下降首先发生在相机输出，不是预瞄容差几何计算导致。
-- `HikRobot` 之前忽略配置的 VID:PID、始终打开枚举第一个 USB 设备，并只调用不检查结果的旧 `MV_CC_SetFrameRate`。现改为按 VID:PID 选择设备，关闭触发模式，启用并设置 `AcquisitionFrameRate`，读取并记录 `ResultingFrameRate`，同时使用最新帧策略和两节点缓冲。
+- `HikRobot` 之前忽略配置的 VID:PID、始终打开枚举第一个 USB 设备，并只调用不检查结果的旧 `MV_CC_SetFrameRate`。现改为按 VID:PID 选择设备，关闭触发模式，同时调用旧/新帧率 API，启动抓流后读取并记录 `ResultingFrameRate`，并取消可能限速的强制两节点/LatestImagesOnly策略（主机一槽队列仍只保留最新帧）。
 - 采集线程不再在阻塞式 `MV_CC_GetImageBuffer` 前固定睡眠 1 ms，避免无限制模式平白损失帧率和增加帧龄。
 - `Runtime.max_loop_hz=0` 现在表示不限频；设为 60.0 仍可做稳定性对照。相机目标由 `Camera.frame_rate=165.0` 控制。需在 Ubuntu/实机启动日志确认 `ResultingFrameRate`，再判断能否恢复约 100 FPS。
 

@@ -147,8 +147,12 @@ C. main.cpp：
 
 F. HikRobot 相机初始化（本轮新增，尚未 Ubuntu 编译）：
 - 按配置的 VID:PID 选择设备，不再无条件打开枚举第一个 USB 设备。
-- 显式设置 `TriggerMode=Off`、`AcquisitionFrameRateEnable=true` 和 `AcquisitionFrameRate=Camera.frame_rate`，并记录 `ResultingFrameRate`；失败时回退旧帧率 API并记录错误。
-- 使用 `LatestImagesOnly` 和两节点缓冲，避免短时处理超时后积累旧帧造成长延迟。
+- 显式设置 `TriggerMode=Off`、`AcquisitionFrameRateEnable=true` 和
+  `AcquisitionFrameRate=Camera.frame_rate`，同时保留旧
+  `MV_CC_SetFrameRate` 调用并记录错误；启动抓流后再次读取
+  `ResultingFrameRate`，采集线程每 60 帧输出 SDK 边界实测 FPS。
+- 不强制 `MV_GrabStrategy_LatestImagesOnly`/两节点缓冲；主机一槽队列已经
+  丢弃旧帧，恢复旧高帧率路径，避免特定 HikRobot 固件因节点数过少限速。
 
 D. 日志和配置：
 - text.yaml 增加 Runtime.max_loop_hz 和 Control.command_slew_max_interval_s 说明。
@@ -195,7 +199,7 @@ E. 命中容差和预瞄点：
 
 6. 不能忽略的电控根因：H7 的不同拨片模式可能有不同 PID/模式门控。用户观察到一档左右跟踪而上下阶跃抖动、另一档更平滑但滞后；主机无法从当前协议识别拨片状态。H7 自动模式中曾发现 found==1/2 还受 Can_open_trigger 和 Fri_watchdog 门控，相关建议已写入 docs/电控待修改记录_2026-12-16.txt。主机稳定档只能限制命令，不能替 H7 修复错误模式门控。
 
-7. 12/16 下午与晚间帧率差异的定量结论：下午 action loop 约 95–103 FPS、相机捕获约 160–165 FPS；晚间 action loop 与相机捕获均约 24 FPS，`camera_query_ms` 约 12–14 ms，而 `vision_ms` 约 1–3 ms、显示约 6 ms。晚间瓶颈首先在相机实际输出，不是预瞄点几何或中值滤波。旧 `HikRobot` 忽略 VID:PID、只开枚举第一个设备、只调用未检查的旧 `MV_CC_SetFrameRate`；本轮改为按 VID:PID 选择设备，强制 `TriggerMode=Off`，设置 `AcquisitionFrameRate`，读取 `ResultingFrameRate`，使用 `LatestImagesOnly`/两节点缓冲，并移除 `GetImageBuffer` 前固定 1 ms 睡眠。必须在 Ubuntu 启动日志确认实际帧率；若仍为约 24 FPS，再检查 USB3 链路、曝光上限和相机固件。
+7. 12/16 下午与晚间帧率差异的定量结论：下午 action loop 约 95–103 FPS、相机捕获约 160–165 FPS；晚间 action loop 与相机捕获均约 24 FPS，`camera_query_ms` 约 12–14 ms，而 `vision_ms` 约 1–3 ms、显示约 6 ms。晚间瓶颈首先在相机实际输出，不是预瞄点几何或中值滤波。旧 `HikRobot` 忽略 VID:PID、只开枚举第一个设备、只调用未检查的旧 `MV_CC_SetFrameRate`；本轮改为按 VID:PID 选择设备，强制 `TriggerMode=Off`，同时设置旧/新帧率 API，启动抓流后读取 `ResultingFrameRate`，并取消可能限速的 `LatestImagesOnly`/两节点强制设置，保留主机一槽队列丢弃旧帧，另移除 `GetImageBuffer` 前固定 1 ms 睡眠。必须在 Ubuntu 启动日志确认实际帧率；若仍为约 24 FPS，再检查 USB3 链路、曝光上限和相机固件。
 
 ======================================================================
 八、H7/电控只读结论（不要在本仓库冒充已修复）

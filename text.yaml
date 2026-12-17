@@ -8,9 +8,10 @@ Runtime:
 Camera:
   exposure_armor: 2500 
   exposure_buff: 2000 
-  # Requested HikRobot AcquisitionFrameRate. The runtime logs the SDK's
-  # ResultingFrameRate; if it is near 24 FPS, inspect trigger/USB state rather
-  # than tuning the vision loop.
+  # Requested HikRobot AcquisitionFrameRate. The camera is 1440x1080 Bayer8;
+  # this requires a USB3 link for the 100-FPS host target. The runtime logs the
+  # effective SDK rate after StartGrabbing and raises an explicit warning when
+  # VMware negotiates USB2 (typically about 24 FPS).
   frame_rate: 165.0
   camera_matrix: [2374.583734143874, 0, 700.7026376077414, 0, 2357.597221612343, 525.4234008238891, 0, 0, 1]
   distort_coeffs: [-0.0196, 0.124545410117226, 0, 0, 0]

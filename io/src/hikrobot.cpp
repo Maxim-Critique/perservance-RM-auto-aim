@@ -164,7 +164,16 @@ void HikRobot::capture_start()
   // the host loop appear to have stalled even though vision takes a few ms.
   ret = MV_CC_SetEnumValueByString(handle_, "TriggerMode", "Off");
   if (ret != MV_OK) {
-    tools::logger()->warn("MV_CC_SetEnumValueByString(TriggerMode=Off) failed: {:#x}", ret);
+    // Older HikRobot runtimes do not expose the string setter even though the
+    // numeric GenICam node is available.  TriggerMode=0 is the standardized
+    // ``Off`` value; keep this fallback so a stale trigger setting cannot
+    // silently hold the camera at a low rate.
+    const auto numeric_ret = MV_CC_SetEnumValue(handle_, "TriggerMode", 0);
+    if (numeric_ret != MV_OK) {
+      tools::logger()->warn(
+          "HikRobot TriggerMode=Off failed (string={:#x}, numeric={:#x})",
+          ret, numeric_ret);
+    }
   }
 
   ret = MV_CC_SetBoolValue(handle_, "AcquisitionFrameRateEnable", true);
@@ -174,18 +183,21 @@ void HikRobot::capture_start()
         ret);
   }
 
+  // Keep both APIs.  Some camera firmware accepts the GenICam node but does
+  // not apply it until the legacy SDK call is made; other firmware has the
+  // opposite behaviour.  The old code used MV_CC_SetFrameRate and reached
+  // the 160+ FPS stream, so dropping that call was an unnecessary regression.
+  const auto legacy_ret = MV_CC_SetFrameRate(
+      handle_, static_cast<float>(frame_rate_));
+  if (legacy_ret != MV_OK) {
+    tools::logger()->warn("MV_CC_SetFrameRate failed: {:#x}", legacy_ret);
+  }
   ret = MV_CC_SetFloatValue(
       handle_, "AcquisitionFrameRate", static_cast<float>(frame_rate_));
   if (ret != MV_OK) {
     tools::logger()->warn(
-        "MV_CC_SetFloatValue(AcquisitionFrameRate={}) failed: {:#x}; "
-        "trying legacy frame-rate API",
+        "MV_CC_SetFloatValue(AcquisitionFrameRate={}) failed: {:#x}",
         frame_rate_, ret);
-    const auto legacy_ret = MV_CC_SetFrameRate(
-        handle_, static_cast<float>(frame_rate_));
-    if (legacy_ret != MV_OK) {
-      tools::logger()->warn("MV_CC_SetFrameRate failed: {:#x}", legacy_ret);
-    }
   }
 
   MVCC_FLOATVALUE resulting_frame_rate{};
@@ -205,22 +217,36 @@ void HikRobot::capture_start()
         "Unable to read ResultingFrameRate after configuration: {:#x}", ret);
   }
 
-  // Keep only the newest SDK image.  This prevents an output-buffer backlog
-  // from turning a temporary processing overrun into a multi-second lag.
-  ret = MV_CC_SetGrabStrategy(handle_, MV_GrabStrategy_LatestImagesOnly);
-  if (ret != MV_OK) {
-    tools::logger()->warn(
-        "MV_CC_SetGrabStrategy(LatestImagesOnly) failed: {:#x}", ret);
-  }
-  ret = MV_CC_SetImageNodeNum(handle_, 2);
-  if (ret != MV_OK) {
-    tools::logger()->warn("MV_CC_SetImageNodeNum(2) failed: {:#x}", ret);
-  }
+  // Do not force the SDK to a two-node LatestImagesOnly buffer here.  That
+  // policy is already implemented by the host-side one-slot queue, while
+  // several HikRobot firmware versions throttle the producer when the SDK
+  // node count is reduced.  The original high-FPS path left the SDK defaults.
 
   ret = MV_CC_StartGrabbing(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_StartGrabbing failed: {:#x}", ret);
     return;
+  }
+
+  // Read the effective setting after grabbing starts.  Reading it only before
+  // StartGrabbing can report the requested value even when USB negotiation or
+  // trigger state has reduced the actual stream.
+  MVCC_FLOATVALUE resulting_after_start{};
+  ret = MV_CC_GetFloatValue(
+      handle_, "ResultingFrameRate", &resulting_after_start);
+  if (ret == MV_OK) {
+    tools::logger()->info(
+        "HikRobot effective frame rate after StartGrabbing: {:.1f} FPS",
+        resulting_after_start.fCurValue);
+    if (resulting_after_start.fCurValue < frame_rate_ * 0.80) {
+      tools::logger()->error(
+          "HikRobot effective FPS {:.1f} is below requested {:.1f}; "
+          "check VMware USB3 attachment, cable, exposure and camera ROI",
+          resulting_after_start.fCurValue, frame_rate_);
+    }
+  } else {
+    tools::logger()->warn(
+        "Unable to read ResultingFrameRate after StartGrabbing: {:#x}", ret);
   }
 
   capture_thread_ = std::thread{[this] {
@@ -229,6 +255,8 @@ void HikRobot::capture_start()
     capturing_ = true;
 
     MV_FRAME_OUT raw;
+    std::uint64_t measured_frames = 0;
+    auto measured_begin = std::chrono::steady_clock::now();
     while (!capture_quit_) {
       // GetImageBuffer blocks until a frame arrives; an extra fixed sleep here
       // only adds latency and reduces the attainable unlimited-loop rate.
@@ -270,6 +298,24 @@ void HikRobot::capture_start()
         overwritten_frames_.fetch_add(1, std::memory_order_relaxed);
       }
       captured_frames_.fetch_add(1, std::memory_order_relaxed);
+
+      // Report the rate measured at the SDK boundary, independently of the
+      // vision loop and profile-file writer.  This distinguishes a physical
+      // USB/trigger limit from host processing time.
+      ++measured_frames;
+      if (measured_frames >= 60) {
+        const auto measured_end = std::chrono::steady_clock::now();
+        const double measured_s = std::chrono::duration<double>(
+            measured_end - measured_begin).count();
+        if (measured_s > 0.0) {
+          tools::logger()->info(
+              "HikRobot measured capture rate: {:.1f} FPS ({} frames/{:.2f}s)",
+              static_cast<double>(measured_frames) / measured_s,
+              measured_frames, measured_s);
+        }
+        measured_frames = 0;
+        measured_begin = measured_end;
+      }
 
       ret = MV_CC_FreeImageBuffer(handle_, &raw);
       if (ret != MV_OK) {
