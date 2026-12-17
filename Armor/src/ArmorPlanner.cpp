@@ -108,6 +108,8 @@ Gimbal_Angle Planner::TrajectoryPlanning(std::shared_ptr<KinematicModel> model){
     debug_info.selected_y = selected.abs_pose.y();
     debug_info.selected_z = selected.abs_pose.z();
     debug_info.selected_yaw = std::atan2(selected.abs_pose.y(), selected.abs_pose.x());
+    debug_info.selected_predict_yaw = selected.predict_yaw;
+    debug_info.hit_time_s = hit_time;
     debug_info.legacy_nearest_yaw =
         std::atan2(nearest.abs_pose.y(), nearest.abs_pose.x());
     debug_info.selection_offset_m =

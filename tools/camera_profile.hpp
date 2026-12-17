@@ -13,6 +13,33 @@ namespace tools {
 // opened directly in a spreadsheet or processed with awk/python.
 class CameraProfileWriter {
 public:
+    // Timings that belong to the host pipeline rather than to the detector
+    // itself.  All *_ms fields are wall-clock durations measured with
+    // steady_clock.  A per-stage instantaneous rate is 1000 / *_ms when the
+    // duration is nonzero; the *_fps fields are observed frame/loop rates.
+    struct FrameTiming {
+        double loop_total_ms = 0.0;
+        double loop_interval_ms = 0.0;
+        double loop_fps = 0.0;
+        double capture_fps_total = 0.0;
+        double consume_fps_total = 0.0;
+        double overwritten_fps_total = 0.0;
+        double loop_fps_1s = 0.0;
+        double capture_fps_1s = 0.0;
+        double consume_fps_1s = 0.0;
+        double overwritten_fps_1s = 0.0;
+        double capture_get_avg_ms = 0.0;
+        double capture_convert_avg_ms = 0.0;
+        bool camera_frame_available = false;
+        double autoaim_ms = 0.0;
+        double vision_aux_ms = 0.0;
+        double state_ms = 0.0;
+        double nav_subscribe_ms = 0.0;
+        double serial_send_ms = 0.0;
+        double display_draw_ms = 0.0;
+        double display_wait_ms = 0.0;
+    };
+
     explicit CameraProfileWriter(const std::string &project_root,
                                  double duration_s = 60.0);
     ~CameraProfileWriter();
@@ -74,7 +101,28 @@ public:
                 double lost_search_omega_deg_s,
                 double command_yaw_rate_limit_deg_s,
                 double command_pitch_rate_limit_deg_s,
-                const std::string &state_mode);
+                double raw_preview_x_m,
+                double raw_preview_y_m,
+                double raw_preview_z_m,
+                double applied_preview_x_m,
+                double applied_preview_y_m,
+                double applied_preview_z_m,
+                double preview_step_m,
+                double preview_speed_mps,
+                double aim_tolerance_distance_m,
+                bool aim_tolerance_pass,
+                bool preview_point_held,
+                int preview_update_reason,
+                const std::string &state_mode,
+                const FrameTiming &timing);
+
+    // Keep camera reconnect/time-out events in the same text file.  They are
+    // comment lines so existing TSV readers can skip them while humans still
+    // see the exact wait and loop duration that caused the missing frame.
+    void RecordCameraTimeout(std::uint64_t frame_index,
+                             double loop_total_ms,
+                             double loop_interval_ms,
+                             double camera_query_ms);
 
     bool Enabled() const { return writer_.is_open(); }
     const std::string &Path() const { return path_; }

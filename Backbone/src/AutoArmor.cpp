@@ -18,6 +18,59 @@ bool ValidTimestamp(const time_point &timestamp)
 {
     return timestamp.time_since_epoch().count() > 0;
 }
+
+double WrappedLerp(double from, double to, double fraction)
+{
+    fraction = std::clamp(fraction, 0.0, 1.0);
+    return WrapYaw(from + WrapYaw(to - from) * fraction);
+}
+
+bool ComputeHitPointOnPlate(
+    double yaw,
+    double pitch,
+    const Eigen::Vector3d &plate_center,
+    double plate_yaw,
+    Eigen::Vector3d &hit_point)
+{
+    if(!std::isfinite(yaw) || !std::isfinite(pitch) ||
+       !plate_center.allFinite() || !std::isfinite(plate_yaw)){
+        return false;
+    }
+    const Eigen::Vector3d ray(
+        std::cos(pitch) * std::cos(yaw),
+        std::cos(pitch) * std::sin(yaw),
+        std::sin(pitch));
+    const Eigen::Vector3d normal(
+        std::cos(plate_yaw), std::sin(plate_yaw), 0.0);
+    const double denominator = normal.dot(ray);
+    if(!std::isfinite(denominator) || std::abs(denominator) < 1e-6){
+        return false;
+    }
+    const double distance = normal.dot(plate_center) / denominator;
+    if(!std::isfinite(distance) || distance <= 0.0){
+        return false;
+    }
+    hit_point = distance * ray;
+    return hit_point.allFinite();
+}
+
+double DistanceToPlateRectangle(
+    const Eigen::Vector3d &point,
+    const Eigen::Vector3d &plate_center,
+    double plate_yaw,
+    double half_width,
+    double half_height)
+{
+    const Eigen::Vector3d horizontal(
+        -std::sin(plate_yaw), std::cos(plate_yaw), 0.0);
+    const Eigen::Vector3d vertical(0.0, 0.0, 1.0);
+    const Eigen::Vector3d delta = point - plate_center;
+    const double horizontal_distance = std::max(
+        std::abs(delta.dot(horizontal)) - half_width, 0.0);
+    const double vertical_distance = std::max(
+        std::abs(delta.dot(vertical)) - half_height, 0.0);
+    return std::hypot(horizontal_distance, vertical_distance);
+}
 }
 
 AutoArmor::AutoArmor(){
@@ -91,11 +144,24 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         aim_ptr.reset();
         tracking_frame_phase_ = 0;
         ResetTrackingMotion();
+        ResetPreviewPoint();
         has_last_command_ = false;
         EndLostSearch();
         model_mismatch_streak_ = 0;
         prediction_blocked_ = false;
         last_mode_ = ds.armor_or_buff;
+    }
+
+    // Seed the command limiter from the measured gimbal pose after a mode
+    // change or process restart. Without this seed, the first valid target
+    // could be compared with zero and create a large startup step.
+    if(!has_last_command_ && ValidTimestamp(ds.timestamp) &&
+       std::isfinite(ds.camera_yaw_angle) &&
+       std::isfinite(ds.camera_pitch_angle)){
+        last_command_yaw_deg_ = tools::R2D(WrapYaw(ds.camera_yaw_angle));
+        last_command_pitch_deg_ = tools::R2D(ds.camera_pitch_angle);
+        last_command_timestamp_ = ds.timestamp;
+        has_last_command_ = true;
     }
 
     const bool locked = aim_ptr && aim_ptr->m_model_observer &&
@@ -206,6 +272,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         tracking_frame_phase_ = 0;
         last_stage_profile_.tracking_frame_phase = 0;
         model_mismatch_streak_ = 0;
+        ResetPreviewPoint();
         if (BeginLostSearch(ds) && SendLostSearch(ds, dg)) {
             safety_suppressed_ = true;
             last_stage_profile_.safety_suppressed = true;
@@ -328,6 +395,11 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             observed_yaw = std::atan2(
                 observed->abs_pose.y(), observed->abs_pose.x());
             observed_pose = observed->abs_pose;
+            if(observed->type == ArmorType::LARGE){
+                last_plate_half_width_m_ = 0.115;
+            }else if(observed->type == ArmorType::SMALL){
+                last_plate_half_width_m_ = 0.065;
+            }
             model_observation_error =
                 (selected_model.abs_pose - observed->abs_pose).norm();
             has_observation_debug = std::isfinite(model_observation_error);
@@ -384,6 +456,20 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             }
         }
     }
+    // Keep motion/lost-search statistics tied to the planner's raw target
+    // bearing.  The preview policy may intentionally hold the applied aim
+    // point for several frames; feeding that held bearing back into the
+    // motion history would falsely make a moving target look stationary.
+    const double motion_target_yaw = gimbal_angle.target_yaw;
+    const bool preview_geometry_valid = ApplyPreviewPointPolicy(
+        gimbal_angle, plan, ds);
+    // Stage fields describe the command after the preview-point policy, not
+    // the pre-hold planner proposal.  This makes the camera profile useful
+    // for checking whether a stable aim was intentionally held.
+    last_stage_profile_.target_yaw_deg = tools::R2D(gimbal_angle.target_yaw);
+    last_stage_profile_.target_pitch_deg =
+        tools::R2D(gimbal_angle.target_pitch);
+    last_stage_profile_.manage_yaw_deg = tools::R2D(gimbal_angle.manage_yaw);
     fire_suppressed_by_model_ = !fire_model_consistent;
     const auto yaw_error_deg = [&](double desired_yaw) {
         return std::abs(tools::R2D(_std_radian(
@@ -392,6 +478,8 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     };
     const bool fire_condition_met = fire_model_consistent && plan.valid &&
         plan.ballistic_solvable &&
+        preview_geometry_valid &&
+        last_stage_profile_.aim_tolerance_pass &&
         yaw_error_deg(gimbal_angle.target_yaw) < 1.5 &&
         yaw_error_deg(gimbal_angle.manage_yaw) < 1.5 &&
         std::abs(tools::R2D(
@@ -513,6 +601,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             }
             return false;
         }
+        ResetPreviewPoint();
         EndLostSearch();
         safety_suppressed_ = true;
         last_stage_profile_.safety_suppressed = true;
@@ -537,7 +626,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         ResetTrackingMotion();
     }
     UpdateTrackingMotion(
-        model, plan.selected_index, gimbal_angle.target_yaw, ds.timestamp);
+        model, plan.selected_index, motion_target_yaw, ds.timestamp);
     last_stage_profile_.radial_distance_m =
         last_motion_summary_.radial_distance_m;
     last_stage_profile_.radial_distance_avg_3s_m =
@@ -785,17 +874,188 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
         command_yaw_deg, command_pitch_deg);
     const int32_t yaw = static_cast<int32_t>(std::lround(
         command_yaw_deg * 1e4));
-    // Search only in yaw.  Do not pass the previous target pitch through the
-    // generic slew limiter: doing so re-sends a stale pitch for several
-    // frames and was the source of the observed vertical jumps during loss.
-    // The measured (filtered) pitch is the hold target while searching.
-    command_pitch_deg = tools::R2D(ds.camera_pitch_angle);
-    last_command_pitch_deg_ = command_pitch_deg;
+    // Hold the measured pitch, but still pass it through the same slew
+    // limiter. Overwriting the limited value here used to create 20--60°
+    // pitch jumps exactly when MainTrack changed to LostSearch.
     const int32_t pitch = static_cast<int32_t>(std::lround(
         command_pitch_deg * 1e4));
     // found=2 is the established non-fire search indication used by the
     // existing protocol. No electrical-control code or fire flag changes.
     dg.Vision2Control(yaw, pitch, 0, 2, 0);
+    return true;
+}
+
+void AutoArmor::ResetPreviewPoint()
+{
+    preview_point_valid_ = false;
+    preview_point_held_ = false;
+    aim_tolerance_pass_ = false;
+    preview_update_reason_ = 0;
+    raw_preview_point_.setZero();
+    applied_preview_point_.setZero();
+    last_raw_preview_point_.setZero();
+    last_raw_preview_timestamp_ = time_point{};
+    preview_step_m_ = 0.0;
+    preview_speed_mps_ = 0.0;
+    aim_tolerance_distance_m_ = 0.0;
+    applied_preview_target_yaw_ = 0.0;
+    applied_preview_target_pitch_ = 0.0;
+    applied_preview_manage_yaw_ = 0.0;
+    // Do not carry a large-plate tolerance into the next lock after a mode
+    // switch or loss; a fresh observation will widen it again when needed.
+    last_plate_half_width_m_ = default_plate_half_width_m_;
+}
+
+bool AutoArmor::ApplyPreviewPointPolicy(
+    Gimbal_Angle &gimbal_angle,
+    const ArmorPlanDebugInfo &plan,
+    const Data_Save &ds)
+{
+    preview_point_held_ = false;
+    aim_tolerance_pass_ = false;
+    preview_update_reason_ = 0;
+    preview_step_m_ = 0.0;
+    preview_speed_mps_ = 0.0;
+    aim_tolerance_distance_m_ = 0.0;
+
+    const Eigen::Vector3d plate_center(
+        plan.selected_x, plan.selected_y, plan.selected_z);
+    const double plate_yaw = std::isfinite(plan.selected_predict_yaw)
+        ? plan.selected_predict_yaw : plan.selected_yaw;
+    Eigen::Vector3d raw_hit_point = Eigen::Vector3d::Zero();
+    if(!plan.valid || !plate_center.allFinite() ||
+       !std::isfinite(plate_yaw) ||
+       !ComputeHitPointOnPlate(
+           gimbal_angle.target_yaw, gimbal_angle.target_pitch,
+           plate_center, plate_yaw, raw_hit_point)){
+        // A non-intersecting/invalid geometry frame must not keep a stale
+        // preview command alive.  The next valid frame starts a fresh point
+        // and is therefore subject to the normal 8 cm initialization policy.
+        ResetPreviewPoint();
+        return false;
+    }
+
+    raw_preview_point_ = raw_hit_point;
+    if(ValidTimestamp(ds.timestamp) &&
+       ValidTimestamp(last_raw_preview_timestamp_)){
+        const double dt_s = std::chrono::duration<double>(
+            ds.timestamp - last_raw_preview_timestamp_).count();
+        if(std::isfinite(dt_s) && dt_s > 1e-6){
+            preview_speed_mps_ =
+                (raw_preview_point_ - last_raw_preview_point_).norm() / dt_s;
+        }
+    }
+    last_raw_preview_point_ = raw_preview_point_;
+    last_raw_preview_timestamp_ = ds.timestamp;
+
+    const double half_width = std::max(
+        1e-4, std::isfinite(last_plate_half_width_m_)
+            ? last_plate_half_width_m_ : default_plate_half_width_m_);
+    const double half_height = std::max(1e-4, plate_half_height_m_);
+    const auto distance_to_rectangle = [&](const Eigen::Vector3d &point) {
+        return DistanceToPlateRectangle(
+            point, plate_center, plate_yaw, half_width, half_height);
+    };
+    const auto disk_inside_tolerance = [&](double distance) {
+        return std::isfinite(distance) &&
+            distance + aim_hit_circle_radius_m_ <=
+                aim_armor_tolerance_radius_m_ + 1e-9;
+    };
+
+    // If the previously applied point is still inside the tolerance region,
+    // keep its command.  This is the hysteresis that prevents centimeter-scale
+    // prediction noise from changing the preview point every frame.
+    if(preview_point_valid_){
+        Eigen::Vector3d held_hit_point = Eigen::Vector3d::Zero();
+        const bool held_geometry_valid = ComputeHitPointOnPlate(
+            applied_preview_target_yaw_, applied_preview_target_pitch_,
+            plate_center, plate_yaw, held_hit_point);
+        const double held_distance = held_geometry_valid
+            ? distance_to_rectangle(held_hit_point)
+            : std::numeric_limits<double>::infinity();
+        if(held_geometry_valid && disk_inside_tolerance(held_distance)){
+            gimbal_angle.target_yaw = applied_preview_target_yaw_;
+            gimbal_angle.target_pitch = applied_preview_target_pitch_;
+            gimbal_angle.manage_yaw = applied_preview_manage_yaw_;
+            // The same command ray can intersect a moving plate at a new
+            // point.  Keep the stored point synchronized with that physical
+            // intersection so the next replacement step is measured from the
+            // actual applied point, not from a stale previous-frame point.
+            applied_preview_point_ = held_hit_point;
+            preview_point_held_ = true;
+            aim_tolerance_pass_ = true;
+            preview_update_reason_ = 2; // held inside tolerance
+            aim_tolerance_distance_m_ = held_distance;
+            last_stage_profile_.raw_preview_x_m = raw_preview_point_.x();
+            last_stage_profile_.raw_preview_y_m = raw_preview_point_.y();
+            last_stage_profile_.raw_preview_z_m = raw_preview_point_.z();
+            last_stage_profile_.applied_preview_x_m =
+                applied_preview_point_.x();
+            last_stage_profile_.applied_preview_y_m =
+                applied_preview_point_.y();
+            last_stage_profile_.applied_preview_z_m =
+                applied_preview_point_.z();
+            last_stage_profile_.preview_step_m = 0.0;
+            last_stage_profile_.preview_speed_mps = preview_speed_mps_;
+            last_stage_profile_.aim_tolerance_distance_m =
+                aim_tolerance_distance_m_;
+            last_stage_profile_.aim_tolerance_pass = true;
+            last_stage_profile_.preview_point_held = true;
+            last_stage_profile_.preview_update_reason = preview_update_reason_;
+            return true;
+        }
+    }
+
+    const Eigen::Vector3d previous_point = applied_preview_point_;
+    const double raw_step = preview_point_valid_
+        ? (raw_preview_point_ - previous_point).norm() : 0.0;
+    double fraction = 1.0;
+    if(!preview_point_valid_){
+        preview_update_reason_ = 1; // initialize after a valid geometry result
+    }else if(!std::isfinite(raw_step) || raw_step <= 1e-9){
+        preview_update_reason_ = 3; // unchanged point
+    }else if(raw_step > max_preview_point_step_m_){
+        fraction = max_preview_point_step_m_ / raw_step;
+        preview_update_reason_ = 4; // spatial step capped at 8 cm
+    }else{
+        preview_update_reason_ = 3; // normal update within the step limit
+    }
+
+    const Eigen::Vector3d candidate_point = preview_point_valid_
+        ? previous_point + (raw_preview_point_ - previous_point) * fraction
+        : raw_preview_point_;
+    preview_step_m_ = preview_point_valid_
+        ? (candidate_point - previous_point).norm() : 0.0;
+    const double candidate_distance = distance_to_rectangle(candidate_point);
+
+    if(preview_point_valid_){
+        gimbal_angle.target_yaw = WrappedLerp(
+            applied_preview_target_yaw_, gimbal_angle.target_yaw, fraction);
+        gimbal_angle.target_pitch = applied_preview_target_pitch_ +
+            (gimbal_angle.target_pitch - applied_preview_target_pitch_) * fraction;
+        gimbal_angle.manage_yaw = WrappedLerp(
+            applied_preview_manage_yaw_, gimbal_angle.manage_yaw, fraction);
+    }
+    applied_preview_point_ = candidate_point;
+    applied_preview_target_yaw_ = gimbal_angle.target_yaw;
+    applied_preview_target_pitch_ = gimbal_angle.target_pitch;
+    applied_preview_manage_yaw_ = gimbal_angle.manage_yaw;
+    preview_point_valid_ = true;
+    aim_tolerance_distance_m_ = candidate_distance;
+    aim_tolerance_pass_ = disk_inside_tolerance(candidate_distance);
+
+    last_stage_profile_.raw_preview_x_m = raw_preview_point_.x();
+    last_stage_profile_.raw_preview_y_m = raw_preview_point_.y();
+    last_stage_profile_.raw_preview_z_m = raw_preview_point_.z();
+    last_stage_profile_.applied_preview_x_m = applied_preview_point_.x();
+    last_stage_profile_.applied_preview_y_m = applied_preview_point_.y();
+    last_stage_profile_.applied_preview_z_m = applied_preview_point_.z();
+    last_stage_profile_.preview_step_m = preview_step_m_;
+    last_stage_profile_.preview_speed_mps = preview_speed_mps_;
+    last_stage_profile_.aim_tolerance_distance_m = aim_tolerance_distance_m_;
+    last_stage_profile_.aim_tolerance_pass = aim_tolerance_pass_;
+    last_stage_profile_.preview_point_held = false;
+    last_stage_profile_.preview_update_reason = preview_update_reason_;
     return true;
 }
 
@@ -825,17 +1085,17 @@ void AutoArmor::ApplyCommandSlew(
 
     double dt_s = std::chrono::duration<double>(
         timestamp - last_command_timestamp_).count();
-    if(!std::isfinite(dt_s) || dt_s <= 0.0 || dt_s > 0.20){
-        // A long camera/serial gap is a new control segment; holding the old
-        // command here would leave the gimbal frozen after recovery.
-        yaw_deg = WrapYaw(tools::D2R(desired_yaw_deg));
-        yaw_deg = tools::R2D(yaw_deg);
-        pitch_deg = desired_pitch_deg;
-        last_command_yaw_deg_ = yaw_deg;
-        last_command_pitch_deg_ = pitch_deg;
+    if(!std::isfinite(dt_s) || dt_s <= 0.0){
+        // Out-of-order timestamps must not turn into a command jump.
+        yaw_deg = last_command_yaw_deg_;
+        pitch_deg = last_command_pitch_deg_;
         last_command_timestamp_ = timestamp;
         return;
     }
+    // A long camera/serial gap is not permission to send the whole target
+    // angle in one packet. Capping dt keeps every recovery step bounded;
+    // following frames continue slewing toward the target.
+    dt_s = std::min(dt_s, command_slew_max_interval_s_);
     const double yaw_delta = WrapYaw(
         tools::D2R(desired_yaw_deg - last_command_yaw_deg_));
     const double max_yaw_delta = tools::D2R(
@@ -877,6 +1137,7 @@ void AutoArmor::Transmit(const Gimbal_Angle &gimbal_angle,const Data_Save &ds,Da
     const auto &plan = planner_ptr->GetDebugInfo();
     bool fire_delta = enable_fire && !fire_suppressed_by_model_ &&
         plan.valid && plan.ballistic_solvable &&
+        aim_tolerance_pass_ &&
         target_yaw_aligned && command_yaw_aligned && pitch_delta;
     dg.Vision2Control(yaw,pitch,m_aim_id,1,fire_delta);
     
@@ -984,6 +1245,41 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
            max_command_model_observation_error_m < max_model_observation_error_m){
             throw std::runtime_error(
                 "Planer.max_command_model_observation_error_m must be finite and no smaller than the fire gate");
+        }
+        const YAML::Node aim_node = config["Aim"];
+        const YAML::Node hit_radius_node = aim_node
+            ? aim_node["hit_circle_radius_m"] : YAML::Node{};
+        const YAML::Node tolerance_radius_node = aim_node
+            ? aim_node["armor_tolerance_radius_m"] : YAML::Node{};
+        const YAML::Node max_preview_step_node = aim_node
+            ? aim_node["max_preview_point_step_m"] : YAML::Node{};
+        const YAML::Node default_half_width_node = aim_node
+            ? aim_node["default_plate_half_width_m"] : YAML::Node{};
+        const YAML::Node half_height_node = aim_node
+            ? aim_node["plate_half_height_m"] : YAML::Node{};
+        aim_hit_circle_radius_m_ = hit_radius_node
+            ? hit_radius_node.as<double>() : 0.03;
+        aim_armor_tolerance_radius_m_ = tolerance_radius_node
+            ? tolerance_radius_node.as<double>() : 0.06;
+        max_preview_point_step_m_ = max_preview_step_node
+            ? max_preview_step_node.as<double>() : 0.08;
+        default_plate_half_width_m_ = default_half_width_node
+            ? default_half_width_node.as<double>() : 0.065;
+        plate_half_height_m_ = half_height_node
+            ? half_height_node.as<double>() : 0.025;
+        last_plate_half_width_m_ = default_plate_half_width_m_;
+        if(!std::isfinite(aim_hit_circle_radius_m_) ||
+           aim_hit_circle_radius_m_ <= 0.0 ||
+           !std::isfinite(aim_armor_tolerance_radius_m_) ||
+           aim_armor_tolerance_radius_m_ < aim_hit_circle_radius_m_ ||
+           !std::isfinite(max_preview_point_step_m_) ||
+           max_preview_point_step_m_ <= 0.0 ||
+           !std::isfinite(default_plate_half_width_m_) ||
+           default_plate_half_width_m_ <= 0.0 ||
+           !std::isfinite(plate_half_height_m_) ||
+           plate_half_height_m_ <= 0.0){
+            throw std::runtime_error(
+                "Aim geometry radii, plate dimensions and preview step must be finite and positive");
         }
         const YAML::Node track_node = config["Track"];
         const YAML::Node cycle_frames_node =
@@ -1130,6 +1426,8 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             ? control_node["stable_yaw_rate_deg_s"] : YAML::Node{};
         const YAML::Node stable_pitch_node = control_node
             ? control_node["stable_pitch_rate_deg_s"] : YAML::Node{};
+        const YAML::Node slew_interval_node = control_node
+            ? control_node["command_slew_max_interval_s"] : YAML::Node{};
         command_yaw_rate_limit_deg_s_ = yaw_rate_node
             ? yaw_rate_node.as<double>() : 240.0;
         command_pitch_rate_limit_deg_s_ = pitch_rate_node
@@ -1144,12 +1442,17 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             command_pitch_rate_limit_deg_s_ = stable_pitch_node
                 ? stable_pitch_node.as<double>() : 90.0;
         }
+        command_slew_max_interval_s_ = slew_interval_node
+            ? slew_interval_node.as<double>() : 0.05;
         if(!std::isfinite(command_yaw_rate_limit_deg_s_) ||
            command_yaw_rate_limit_deg_s_ <= 0.0 ||
            !std::isfinite(command_pitch_rate_limit_deg_s_) ||
-           command_pitch_rate_limit_deg_s_ <= 0.0){
+           command_pitch_rate_limit_deg_s_ <= 0.0 ||
+           !std::isfinite(command_slew_max_interval_s_) ||
+           command_slew_max_interval_s_ <= 0.0 ||
+           command_slew_max_interval_s_ > 0.05){
             throw std::runtime_error(
-                "Control command rate limits must be finite and positive");
+                "Control command rate limits/interval are invalid");
         }
         show = config["Camera"]["show"].as<int>();
         const YAML::Node motion_state_node = config["Camera"][

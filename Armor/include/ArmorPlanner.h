@@ -21,6 +21,10 @@ struct ArmorPlanDebugInfo
     double selected_y = 0.0;
     double selected_z = 0.0;
     double selected_yaw = 0.0;
+    // Radial/plate orientation of the selected synthetic armor at hit time.
+    // This is distinct from selected_yaw, which is only the center azimuth.
+    double selected_predict_yaw = 0.0;
+    double hit_time_s = 0.0;
     double legacy_nearest_yaw = 0.0;
     double selection_offset_m = 0.0;
 };

@@ -8,8 +8,11 @@ using namespace std::chrono_literals;
 
 namespace io
 {
-HikRobot::HikRobot(double exposure_us, double gain, const std::string & vid_pid)
-: exposure_us_(exposure_us), gain_(gain),daemon_quit_(false), queue_(1),  vid_(-1), pid_(-1)
+HikRobot::HikRobot(double exposure_us, double gain, const std::string & vid_pid,
+                   double frame_rate)
+: exposure_us_(exposure_us), gain_(gain),
+  frame_rate_(frame_rate > 0.0 ? frame_rate : 165.0),
+  daemon_quit_(false), queue_(1), vid_(-1), pid_(-1)
 {
   set_vid_pid(vid_pid);
   if (libusb_init(NULL)) tools::logger()->warn("Unable to init libusb!");
@@ -72,6 +75,9 @@ HikRobot::CameraStats HikRobot::GetStats() const noexcept
   stats.captured_frames = captured_frames_.load(std::memory_order_relaxed);
   stats.overwritten_frames = overwritten_frames_.load(std::memory_order_relaxed);
   stats.queried_frames = queried_frames_.load(std::memory_order_relaxed);
+  stats.capture_get_us = capture_get_us_.load(std::memory_order_relaxed);
+  stats.capture_convert_us =
+      capture_convert_us_.load(std::memory_order_relaxed);
   return stats;
 }
 
@@ -102,23 +108,114 @@ void HikRobot::capture_start()
     return;
   }
 
-  ret = MV_CC_CreateHandle(&handle_, device_list.pDeviceInfo[0]);
+  // The previous implementation always opened the first enumerated USB
+  // device.  Enumeration order changes when cameras are unplugged or when
+  // the side cameras are present, so the main camera could silently inherit
+  // another device's trigger/frame-rate configuration.  Prefer the requested
+  // VID:PID and keep a safe first-device fallback for old deployments.
+  MV_CC_DEVICE_INFO *selected_info = nullptr;
+  for (unsigned int i = 0; i < device_list.nDeviceNum; ++i) {
+    auto *candidate = device_list.pDeviceInfo[i];
+    if (!candidate) continue;
+    if (vid_ >= 0 && pid_ >= 0 &&
+        candidate->nTLayerType == MV_USB_DEVICE &&
+        candidate->SpecialInfo.stUsb3VInfo.idVendor ==
+            static_cast<unsigned short>(vid_) &&
+        candidate->SpecialInfo.stUsb3VInfo.idProduct ==
+            static_cast<unsigned short>(pid_)) {
+      selected_info = candidate;
+      tools::logger()->info(
+          "Selected HikRobot USB camera {:04x}:{:04x} at index {}",
+          vid_, pid_, i);
+      break;
+    }
+  }
+  if (!selected_info) {
+    selected_info = device_list.pDeviceInfo[0];
+    tools::logger()->warn(
+        "Requested HikRobot camera {:04x}:{:04x} was not found; "
+        "falling back to enumerated device 0",
+        vid_, pid_);
+  }
+
+  ret = MV_CC_CreateHandle(&handle_, selected_info);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_CreateHandle failed: {:#x}", ret);
+    handle_ = nullptr;
     return;
   }
 
   ret = MV_CC_OpenDevice(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_OpenDevice failed: {:#x}", ret);
+    MV_CC_DestroyHandle(handle_);
+    handle_ = nullptr;
     return;
   }
+  device_open_ = true;
 
   set_enum_value("BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_CONTINUOUS);
   set_enum_value("ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
   set_enum_value("GainAuto", MV_GAIN_MODE_CONTINUOUS);
   set_float_value("ExposureTime", exposure_us_);
-  MV_CC_SetFrameRate(handle_,165);
+
+  // Explicitly force free-run acquisition.  A camera left in trigger mode can
+  // report a healthy connection while delivering only ~24 FPS, which makes
+  // the host loop appear to have stalled even though vision takes a few ms.
+  ret = MV_CC_SetEnumValueByString(handle_, "TriggerMode", "Off");
+  if (ret != MV_OK) {
+    tools::logger()->warn("MV_CC_SetEnumValueByString(TriggerMode=Off) failed: {:#x}", ret);
+  }
+
+  ret = MV_CC_SetBoolValue(handle_, "AcquisitionFrameRateEnable", true);
+  if (ret != MV_OK) {
+    tools::logger()->warn(
+        "MV_CC_SetBoolValue(AcquisitionFrameRateEnable=true) failed: {:#x}",
+        ret);
+  }
+
+  ret = MV_CC_SetFloatValue(
+      handle_, "AcquisitionFrameRate", static_cast<float>(frame_rate_));
+  if (ret != MV_OK) {
+    tools::logger()->warn(
+        "MV_CC_SetFloatValue(AcquisitionFrameRate={}) failed: {:#x}; "
+        "trying legacy frame-rate API",
+        frame_rate_, ret);
+    const auto legacy_ret = MV_CC_SetFrameRate(
+        handle_, static_cast<float>(frame_rate_));
+    if (legacy_ret != MV_OK) {
+      tools::logger()->warn("MV_CC_SetFrameRate failed: {:#x}", legacy_ret);
+    }
+  }
+
+  MVCC_FLOATVALUE resulting_frame_rate{};
+  ret = MV_CC_GetFloatValue(
+      handle_, "ResultingFrameRate", &resulting_frame_rate);
+  if (ret == MV_OK) {
+    tools::logger()->info(
+        "HikRobot frame-rate request {:.1f} FPS, resulting {:.1f} FPS",
+        frame_rate_, resulting_frame_rate.fCurValue);
+    if (resulting_frame_rate.fCurValue < frame_rate_ * 0.80) {
+      tools::logger()->warn(
+          "HikRobot resulting frame rate is far below request; "
+          "check USB3 link, trigger state and exposure limits");
+    }
+  } else {
+    tools::logger()->warn(
+        "Unable to read ResultingFrameRate after configuration: {:#x}", ret);
+  }
+
+  // Keep only the newest SDK image.  This prevents an output-buffer backlog
+  // from turning a temporary processing overrun into a multi-second lag.
+  ret = MV_CC_SetGrabStrategy(handle_, MV_GrabStrategy_LatestImagesOnly);
+  if (ret != MV_OK) {
+    tools::logger()->warn(
+        "MV_CC_SetGrabStrategy(LatestImagesOnly) failed: {:#x}", ret);
+  }
+  ret = MV_CC_SetImageNodeNum(handle_, 2);
+  if (ret != MV_OK) {
+    tools::logger()->warn("MV_CC_SetImageNodeNum(2) failed: {:#x}", ret);
+  }
 
   ret = MV_CC_StartGrabbing(handle_);
   if (ret != MV_OK) {
@@ -133,16 +230,22 @@ void HikRobot::capture_start()
 
     MV_FRAME_OUT raw;
     while (!capture_quit_) {
-      std::this_thread::sleep_for(1ms);
-
+      // GetImageBuffer blocks until a frame arrives; an extra fixed sleep here
+      // only adds latency and reduces the attainable unlimited-loop rate.
       unsigned int ret;
       unsigned int nMsec = 100;
 
+      const auto get_begin = std::chrono::steady_clock::now();
       ret = MV_CC_GetImageBuffer(handle_, &raw, nMsec);
+      const auto get_end = std::chrono::steady_clock::now();
       if (ret != MV_OK) {
         tools::logger()->warn("MV_CC_GetImageBuffer failed: {:#x}", ret);
         break;
       }
+      capture_get_us_.fetch_add(
+          static_cast<std::uint64_t>(std::chrono::duration_cast<
+              std::chrono::microseconds>(get_end - get_begin).count()),
+          std::memory_order_relaxed);
 
       auto timestamp = std::chrono::steady_clock::now();
       cv::Mat img(cv::Size(raw.stFrameInfo.nWidth, raw.stFrameInfo.nHeight), CV_8U, raw.pBufAddr);
@@ -154,7 +257,13 @@ void HikRobot::capture_start()
         {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2RGB},
         {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2RGB},
         {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2RGB}};
+      const auto convert_begin = std::chrono::steady_clock::now();
       cv::cvtColor(img, dst_image, type_map.at(pixel_type));
+      const auto convert_end = std::chrono::steady_clock::now();
+      capture_convert_us_.fetch_add(
+          static_cast<std::uint64_t>(std::chrono::duration_cast<
+              std::chrono::microseconds>(convert_end - convert_begin).count()),
+          std::memory_order_relaxed);
       img = dst_image;
 
       if (queue_.push({img, timestamp})) {
@@ -179,25 +288,33 @@ void HikRobot::capture_stop()
   capture_quit_ = true;
   if (capture_thread_.joinable()) capture_thread_.join();
 
+  // capture_start can fail before a handle is created (or before the device
+  // is opened).  Do not call SDK stop/close functions on an invalid handle
+  // while the daemon is retrying a disconnected camera.
+  if (!device_open_ || handle_ == nullptr) {
+    handle_ = nullptr;
+    device_open_ = false;
+    return;
+  }
+
   unsigned int ret;
 
   ret = MV_CC_StopGrabbing(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_StopGrabbing failed: {:#x}", ret);
-    return;
   }
 
   ret = MV_CC_CloseDevice(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_CloseDevice failed: {:#x}", ret);
-    return;
   }
 
   ret = MV_CC_DestroyHandle(handle_);
   if (ret != MV_OK) {
     tools::logger()->warn("MV_CC_DestroyHandle failed: {:#x}", ret);
-    return;
   }
+  handle_ = nullptr;
+  device_open_ = false;
 }
 
 void HikRobot::set_float_value(const std::string & name, double value)

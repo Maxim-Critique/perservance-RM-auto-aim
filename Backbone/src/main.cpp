@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cmath>
 #include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <linux/videodev2.h>
@@ -64,6 +66,21 @@ int main()
     auto exposure_armor = yaml["Camera"]["exposure_armor"].as<double>();
     auto exposure_buff = yaml["Camera"]["exposure_buff"].as<double>();
     auto show = yaml["Camera"]["show"].as<int>();
+    const auto runtime_node = yaml["Runtime"];
+    const auto max_loop_hz_node = runtime_node
+        ? runtime_node["max_loop_hz"] : YAML::Node{};
+    const double max_loop_hz = max_loop_hz_node
+        ? max_loop_hz_node.as<double>() : 0.0;
+    if(!std::isfinite(max_loop_hz) || max_loop_hz < 0.0 ||
+       max_loop_hz > 240.0){
+        throw std::runtime_error(
+            "Runtime.max_loop_hz must be finite, 0 (unlimited) or in (0,240]");
+    }
+    const bool paced_loop = max_loop_hz > 0.0;
+    const auto loop_period = paced_loop
+        ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+              std::chrono::duration<double>(1.0 / max_loop_hz))
+        : std::chrono::steady_clock::duration::zero();
     // The auxiliary USB cameras are optional.  Keep them disabled by default
     // while the two side cameras are being repaired; this also avoids opening
     // unavailable /dev/video devices and starting two extra inference threads.
@@ -72,6 +89,14 @@ int main()
         ? usb_enabled_node.as<bool>() : false;
     const auto display_width_node = yaml["Camera"]["display_max_width"];
     const auto display_height_node = yaml["Camera"]["display_max_height"];
+    const auto camera_frame_rate_node = yaml["Camera"]["frame_rate"];
+    const double camera_frame_rate = camera_frame_rate_node
+        ? camera_frame_rate_node.as<double>() : 165.0;
+    if(!std::isfinite(camera_frame_rate) || camera_frame_rate <= 0.0 ||
+       camera_frame_rate > 240.0){
+        throw std::runtime_error(
+            "Camera.frame_rate must be finite and in (0,240]");
+    }
     int display_max_width = display_width_node
         ? display_width_node.as<int>() : 960;
     int display_max_height = display_height_node
@@ -79,7 +104,8 @@ int main()
     if(display_max_width <= 0) display_max_width = 960;
     if(display_max_height <= 0) display_max_height = 720;
     tools::Exiter exiter;
-    std::unique_ptr<io::HikRobot> camera_ = std::make_unique<io::HikRobot>(exposure_armor, 0, "2bdf:0001");
+    std::unique_ptr<io::HikRobot> camera_ = std::make_unique<io::HikRobot>(
+        exposure_armor, 0, "2bdf:0001", camera_frame_rate);
     std::unique_ptr<io::SerialPort> serial_ = std::make_unique<io::SerialPort>("/dev/ttyACM0");
     std::unique_ptr<io::ROS2>ros2_ = std::make_unique<io::ROS2>();
     std::unique_ptr<AutoArmor> armor_ = std::make_unique<AutoArmor>();
@@ -102,10 +128,15 @@ int main()
              std::filesystem::exists(current_dir.parent_path() / "text.yaml")){
         profile_project_root = current_dir.parent_path();
     }
+    // The second argument is the profile recording duration in seconds, not
+    // a loop-rate limit; Runtime.max_loop_hz controls pacing above.
     tools::CameraProfileWriter camera_profile(
         profile_project_root.string(), 60.0);
     std::uint64_t profile_frame_index = 0;
-    tools::Recorder recorder(165);  // 30fps录制
+    // Keep one recording segment for 165 s (the second constructor argument
+    // retains the recorder's default 30 FPS); the actual camera/processing
+    // FPS is measured below and written to the camera profile.
+    tools::Recorder recorder(165);
 
     // One-second, low-overhead telemetry for the real-camera profiling script.
     auto profile_last_report = std::chrono::steady_clock::now();
@@ -119,16 +150,54 @@ int main()
     double profile_vision_ms = 0.0;
     double profile_control_ms = 0.0;
     double profile_display_ms = 0.0;
+    double profile_autoaim_ms = 0.0;
+    double profile_vision_aux_ms = 0.0;
+    double profile_state_ms = 0.0;
+    double profile_nav_subscribe_ms = 0.0;
+    double profile_serial_send_ms = 0.0;
+    double profile_display_draw_ms = 0.0;
+    double profile_display_wait_ms = 0.0;
     double profile_frame_age_ms = 0.0;
     double profile_frame_age_max_ms = 0.0;
+    double profile_loop_fps_1s = 0.0;
+    double profile_capture_fps_1s = 0.0;
+    double profile_consume_fps_1s = 0.0;
+    double profile_overwritten_fps_1s = 0.0;
+    const auto profile_start_time = std::chrono::steady_clock::now();
+    auto previous_frame_begin = std::chrono::steady_clock::time_point{};
 
+    // Pace the complete camera -> vision -> control -> serial loop only when
+    // requested.  max_loop_hz == 0 deliberately leaves the host unlimited;
+    // the camera and processing cost then determine the achievable FPS.
+    auto next_loop_deadline = std::chrono::steady_clock::now();
     while(!exiter.exit()){
+        if (paced_loop) {
+            const auto now = std::chrono::steady_clock::now();
+            if(now < next_loop_deadline){
+                std::this_thread::sleep_until(next_loop_deadline);
+            }
+            next_loop_deadline = std::chrono::steady_clock::now() + loop_period;
+        }
+        const auto frame_loop_begin = std::chrono::steady_clock::now();
+        const double frame_loop_interval_ms =
+            previous_frame_begin.time_since_epoch().count() == 0
+                ? 0.0
+                : std::chrono::duration<double, std::milli>(
+                      frame_loop_begin - previous_frame_begin).count();
+        previous_frame_begin = frame_loop_begin;
         double frame_camera_query_ms = 0.0;
         double frame_serial_query_ms = 0.0;
         double frame_record_ms = 0.0;
         double frame_vision_ms = 0.0;
         double frame_control_ms = 0.0;
         double frame_display_ms = 0.0;
+        double frame_autoaim_ms = 0.0;
+        double frame_vision_aux_ms = 0.0;
+        double frame_state_ms = 0.0;
+        double frame_nav_subscribe_ms = 0.0;
+        double frame_serial_send_ms = 0.0;
+        double frame_display_draw_ms = 0.0;
+        double frame_display_wait_ms = 0.0;
         bool frame_detection_ran = false;
         bool frame_prediction_only = false;
         double frame_prediction_age_s = 0.0;
@@ -167,6 +236,13 @@ int main()
                 cv::waitKey(1);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const auto timeout_end = std::chrono::steady_clock::now();
+            camera_profile.RecordCameraTimeout(
+                profile_frame_index++,
+                std::chrono::duration<double, std::milli>(
+                    timeout_end - frame_loop_begin).count(),
+                frame_loop_interval_ms,
+                frame_camera_query_ms);
             continue;
         }
 
@@ -194,13 +270,17 @@ int main()
         stage_begin = std::chrono::steady_clock::now();
         if(!ds.armor_or_buff||ds.armor_or_buff == 3){
             if(ds.armor_or_buff != last_mode) camera_->SetExposure(exposure_armor);
+            const auto autoaim_begin = std::chrono::steady_clock::now();
             armor_->AutoAim(img,ds,dg);
+            frame_autoaim_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - autoaim_begin).count();
             frame_detection_ran = armor_->LastDetectionRan();
             frame_prediction_only = armor_->LastPredictionOnly();
             frame_prediction_age_s = armor_->LastPredictionAgeSeconds();
             frame_stage_profile = armor_->LastStageProfile();
             frame_safety_suppressed = armor_->SafetySuppressed();
             frame_lost_search = armor_->LostSearchActive();
+            const auto vision_aux_begin = std::chrono::steady_clock::now();
             if (usb_camera_enabled && !perceptron) {
                 perceptron = std::make_unique<Omniperception::Perceptron>(
                     usb_camera0.get(), usb_camera2.get(), ds.color, YamlPath);
@@ -213,20 +293,34 @@ int main()
                 ros2_->publish(ds.go_back);
             }else if(ds.go_back == 1) ros2_->publish(1);
             else ros2_->publish(0);
+            frame_vision_aux_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - vision_aux_begin).count();
+            const auto state_begin = std::chrono::steady_clock::now();
             if(frame_lost_search) state.LostSearch(dg);
             else if(frame_safety_suppressed) state.Suppress(dg);
             else state.Step(t, dg);
+            frame_state_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - state_begin).count();
             frame_state_mode = state.ModeName();
             if (perceptron) perceptron->SetActive(state.UsbActive());
         }else{
             if(ds.armor_or_buff != last_mode) camera_->SetExposure(exposure_buff);
+            const auto vision_aux_begin = std::chrono::steady_clock::now();
             ros2_->publish(ds.go_back);
+            frame_vision_aux_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - vision_aux_begin).count();
+            const auto autoaim_begin = std::chrono::steady_clock::now();
             buff_->AutoAim(img,ds,dg);
+            frame_autoaim_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - autoaim_begin).count();
         }
         stage_end = std::chrono::steady_clock::now();
         frame_vision_ms = std::chrono::duration<double, std::milli>(
             stage_end - stage_begin).count();
         profile_vision_ms += frame_vision_ms;
+        profile_autoaim_ms += frame_autoaim_ms;
+        profile_vision_aux_ms += frame_vision_aux_ms;
+        profile_state_ms += frame_state_ms;
         if(frame_detection_ran) ++profile_detection_count;
         if(frame_prediction_only) ++profile_prediction_count;
 
@@ -234,21 +328,30 @@ int main()
         last_mode = static_cast<int>(ds.armor_or_buff);
         tools::logger()->debug("ds.go_back {} ,mode {}",ds.go_back,ds.armor_or_buff);
 
+        const auto nav_begin = std::chrono::steady_clock::now();
         std::vector<int16_t> received_data = ros2_->subscribe_autoaim_target();
         if(!received_data.empty()) {
             dg.Nav2Control(received_data[0],received_data[1]);
             tools::logger()->debug("received_data {} {}",received_data[0],received_data[1]);
         }
+        frame_nav_subscribe_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - nav_begin).count();
 
+        const auto serial_send_begin = std::chrono::steady_clock::now();
         serial_->SendData(dg);
+        frame_serial_send_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - serial_send_begin).count();
         stage_end = std::chrono::steady_clock::now();
         frame_control_ms = std::chrono::duration<double, std::milli>(
             stage_end - stage_begin).count();
         profile_control_ms += frame_control_ms;
+        profile_nav_subscribe_ms += frame_nav_subscribe_ms;
+        profile_serial_send_ms += frame_serial_send_ms;
 
         stage_begin = std::chrono::steady_clock::now();
         if(show)
         {            
+            const auto display_draw_begin = std::chrono::steady_clock::now();
             drawAngleInfo(img, ds, dg);
             // Resize only the display copy. Detection, calibration and the
             // recorded camera frame keep their original pixels and field of
@@ -262,15 +365,65 @@ int main()
                 cv::resize(img, display_img, cv::Size(), scale, scale,
                            cv::INTER_AREA);
             }
+            frame_display_draw_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - display_draw_begin).count();
+            const auto display_wait_begin = std::chrono::steady_clock::now();
             imshow("image", display_img);
             cv::waitKey(1);
+            frame_display_wait_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - display_wait_begin).count();
         }
         stage_end = std::chrono::steady_clock::now();
         frame_display_ms = std::chrono::duration<double, std::milli>(
             stage_end - stage_begin).count();
         profile_display_ms += frame_display_ms;
+        profile_display_draw_ms += frame_display_draw_ms;
+        profile_display_wait_ms += frame_display_wait_ms;
 
         const auto frame_camera_stats = camera_->GetStats();
+        const auto frame_loop_end = std::chrono::steady_clock::now();
+        const double frame_loop_total_ms =
+            std::chrono::duration<double, std::milli>(
+                frame_loop_end - frame_loop_begin).count();
+        const double profile_elapsed_s = std::max(
+            1e-6, std::chrono::duration<double>(
+                      frame_loop_end - profile_start_time).count());
+        tools::CameraProfileWriter::FrameTiming frame_timing{};
+        frame_timing.loop_total_ms = frame_loop_total_ms;
+        frame_timing.loop_interval_ms = frame_loop_interval_ms;
+        frame_timing.loop_fps = frame_loop_interval_ms > 1e-6
+            ? 1000.0 / frame_loop_interval_ms : 0.0;
+        frame_timing.capture_fps_total =
+            static_cast<double>(frame_camera_stats.captured_frames) /
+            profile_elapsed_s;
+        frame_timing.consume_fps_total =
+            static_cast<double>(frame_camera_stats.queried_frames) /
+            profile_elapsed_s;
+        frame_timing.overwritten_fps_total =
+            static_cast<double>(frame_camera_stats.overwritten_frames) /
+            profile_elapsed_s;
+        frame_timing.loop_fps_1s = profile_loop_fps_1s;
+        frame_timing.capture_fps_1s = profile_capture_fps_1s;
+        frame_timing.consume_fps_1s = profile_consume_fps_1s;
+        frame_timing.overwritten_fps_1s = profile_overwritten_fps_1s;
+        if (frame_camera_stats.captured_frames > 0) {
+            frame_timing.capture_get_avg_ms =
+                static_cast<double>(frame_camera_stats.capture_get_us) /
+                static_cast<double>(frame_camera_stats.captured_frames) /
+                1000.0;
+            frame_timing.capture_convert_avg_ms =
+                static_cast<double>(frame_camera_stats.capture_convert_us) /
+                static_cast<double>(frame_camera_stats.captured_frames) /
+                1000.0;
+        }
+        frame_timing.camera_frame_available = true;
+        frame_timing.autoaim_ms = frame_autoaim_ms;
+        frame_timing.vision_aux_ms = frame_vision_aux_ms;
+        frame_timing.state_ms = frame_state_ms;
+        frame_timing.nav_subscribe_ms = frame_nav_subscribe_ms;
+        frame_timing.serial_send_ms = frame_serial_send_ms;
+        frame_timing.display_draw_ms = frame_display_draw_ms;
+        frame_timing.display_wait_ms = frame_display_wait_ms;
         const auto command_angles = DecodeControlAngles(dg);
         camera_profile.Record(
             profile_frame_index++, frame_age_ms,
@@ -323,7 +476,20 @@ int main()
              frame_stage_profile.lost_search_omega_deg_s,
              frame_stage_profile.command_yaw_rate_limit_deg_s,
              frame_stage_profile.command_pitch_rate_limit_deg_s,
-             frame_state_mode);
+             frame_stage_profile.raw_preview_x_m,
+             frame_stage_profile.raw_preview_y_m,
+             frame_stage_profile.raw_preview_z_m,
+             frame_stage_profile.applied_preview_x_m,
+             frame_stage_profile.applied_preview_y_m,
+             frame_stage_profile.applied_preview_z_m,
+             frame_stage_profile.preview_step_m,
+             frame_stage_profile.preview_speed_mps,
+             frame_stage_profile.aim_tolerance_distance_m,
+             frame_stage_profile.aim_tolerance_pass,
+             frame_stage_profile.preview_point_held,
+             frame_stage_profile.preview_update_reason,
+             frame_state_mode,
+             frame_timing);
 
         ++profile_loop_count;
         const auto profile_now = std::chrono::steady_clock::now();
@@ -340,6 +506,20 @@ int main()
             const double overwritten_fps = static_cast<double>(
                 camera_stats.overwritten_frames -
                 profile_last_camera_stats.overwritten_frames) / profile_window_s;
+            const auto captured_delta = camera_stats.captured_frames -
+                profile_last_camera_stats.captured_frames;
+            const double capture_get_avg_ms = captured_delta == 0
+                ? 0.0
+                : static_cast<double>(
+                      camera_stats.capture_get_us -
+                      profile_last_camera_stats.capture_get_us) /
+                  static_cast<double>(captured_delta) / 1000.0;
+            const double capture_convert_avg_ms = captured_delta == 0
+                ? 0.0
+                : static_cast<double>(
+                      camera_stats.capture_convert_us -
+                      profile_last_camera_stats.capture_convert_us) /
+                  static_cast<double>(captured_delta) / 1000.0;
             const double loop_fps = static_cast<double>(profile_loop_count) /
                 profile_window_s;
             const double divisor = profile_loop_count == 0
@@ -353,7 +533,11 @@ int main()
                 "frame_age_avg_ms={:.2f} frame_age_max_ms={:.2f} "
                 "camera_query_ms={:.2f} serial_query_ms={:.2f} "
                 "record_ms={:.2f} vision_ms={:.2f} control_ms={:.2f} "
-                "display_ms={:.2f}",
+                "display_ms={:.2f} autoaim_ms={:.2f} vision_aux_ms={:.2f} "
+                "state_ms={:.2f} nav_subscribe_ms={:.2f} "
+                "serial_send_ms={:.2f} display_draw_ms={:.2f} "
+                "display_wait_ms={:.2f} capture_get_avg_ms={:.2f} "
+                "capture_convert_avg_ms={:.2f}",
                 profile_window_s, loop_fps, capture_fps, consume_fps,
                 camera_stats.overwritten_frames, overwritten_fps,
                 static_cast<double>(profile_detection_count) / profile_window_s,
@@ -364,7 +548,21 @@ int main()
                 profile_record_ms / divisor,
                 profile_vision_ms / divisor,
                 profile_control_ms / divisor,
-                profile_display_ms / divisor);
+                profile_display_ms / divisor,
+                profile_autoaim_ms / divisor,
+                profile_vision_aux_ms / divisor,
+                profile_state_ms / divisor,
+                profile_nav_subscribe_ms / divisor,
+                profile_serial_send_ms / divisor,
+                profile_display_draw_ms / divisor,
+                profile_display_wait_ms / divisor,
+                capture_get_avg_ms,
+                capture_convert_avg_ms);
+
+            profile_loop_fps_1s = loop_fps;
+            profile_capture_fps_1s = capture_fps;
+            profile_consume_fps_1s = consume_fps;
+            profile_overwritten_fps_1s = overwritten_fps;
 
             profile_last_report = profile_now;
             profile_last_camera_stats = camera_stats;
@@ -377,6 +575,13 @@ int main()
             profile_vision_ms = 0.0;
             profile_control_ms = 0.0;
             profile_display_ms = 0.0;
+            profile_autoaim_ms = 0.0;
+            profile_vision_aux_ms = 0.0;
+            profile_state_ms = 0.0;
+            profile_nav_subscribe_ms = 0.0;
+            profile_serial_send_ms = 0.0;
+            profile_display_draw_ms = 0.0;
+            profile_display_wait_ms = 0.0;
             profile_frame_age_ms = 0.0;
             profile_frame_age_max_ms = 0.0;
         }

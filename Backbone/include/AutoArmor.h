@@ -36,6 +36,18 @@ public:
         double target_pitch_deg = 0.0;
         double manage_yaw_deg = 0.0;
         double observed_yaw_deg = 0.0;
+        double raw_preview_x_m = 0.0;
+        double raw_preview_y_m = 0.0;
+        double raw_preview_z_m = 0.0;
+        double applied_preview_x_m = 0.0;
+        double applied_preview_y_m = 0.0;
+        double applied_preview_z_m = 0.0;
+        double preview_step_m = 0.0;
+        double preview_speed_mps = 0.0;
+        double aim_tolerance_distance_m = 0.0;
+        bool aim_tolerance_pass = false;
+        bool preview_point_held = false;
+        int preview_update_reason = 0;
         double selection_offset_m = 0.0;
         double model_observation_error_m = 0.0;
         bool safety_suppressed = false;
@@ -113,6 +125,13 @@ private:
         const time_point &timestamp,
         double &yaw_deg,
         double &pitch_deg);
+    // Keep the predicted hit disk stable inside the projected armor tolerance
+    // region, and cap only the spatial step when a new preview point is needed.
+    bool ApplyPreviewPointPolicy(
+        Gimbal_Angle &gimbal_angle,
+        const ArmorPlanDebugInfo &plan,
+        const Data_Save &ds);
+    void ResetPreviewPoint();
     /////////////////////////////////变量/////////////////////////////
     double time_interval;                             // 两次时间间隔
     std::unique_ptr<Aim> aim_ptr;                     // 整车观测的指针
@@ -189,6 +208,33 @@ private:
     int control_profile_ = 3;
     double command_yaw_rate_limit_deg_s_ = 240.0;
     double command_pitch_rate_limit_deg_s_ = 180.0;
+    // Never turn a long camera/serial gap into a large one-frame command.
+    // This is deliberately capped below one normal control period.
+    double command_slew_max_interval_s_ = 0.05;
+
+    // Geometry policy: a 3 cm hit disk must fit inside the 6 cm tolerance
+    // dilation of the projected armor rectangle.  A replacement preview point
+    // may move at most 8 cm per frame; velocity itself is not filtered here.
+    double aim_hit_circle_radius_m_ = 0.03;
+    double aim_armor_tolerance_radius_m_ = 0.06;
+    double max_preview_point_step_m_ = 0.08;
+    double default_plate_half_width_m_ = 0.065;
+    double plate_half_height_m_ = 0.025;
+    double last_plate_half_width_m_ = 0.065;
+    bool preview_point_valid_ = false;
+    bool preview_point_held_ = false;
+    bool aim_tolerance_pass_ = false;
+    int preview_update_reason_ = 0;
+    Eigen::Vector3d raw_preview_point_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d applied_preview_point_ = Eigen::Vector3d::Zero();
+    Eigen::Vector3d last_raw_preview_point_ = Eigen::Vector3d::Zero();
+    time_point last_raw_preview_timestamp_{};
+    double preview_step_m_ = 0.0;
+    double preview_speed_mps_ = 0.0;
+    double aim_tolerance_distance_m_ = 0.0;
+    double applied_preview_target_yaw_ = 0.0;
+    double applied_preview_target_pitch_ = 0.0;
+    double applied_preview_manage_yaw_ = 0.0;
     bool has_last_command_ = false;
     double last_command_yaw_deg_ = 0.0;
     double last_command_pitch_deg_ = 0.0;

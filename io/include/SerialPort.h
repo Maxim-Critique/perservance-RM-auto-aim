@@ -19,7 +19,9 @@ public:
     bool configure_serial(int fd);
     void restart_serial(void); // 尝试重连的函数
     void read_data();
-    void SendData(const struct Data_Get &data);
+    // Clamp command angles in-place before writing so telemetry and wire
+    // bytes describe the same command.
+    void SendData(struct Data_Get &data);
     void Query(Data_Save &ds,const time_point &t);
     int fd;
     int last_fd;
@@ -33,10 +35,16 @@ private:
     // Protect the descriptor so a reconnect cannot leave either path blocked
     // on a stale/closed descriptor.
     mutable std::mutex fd_mutex_;
+    std::mutex tx_mutex_;
+    bool tx_command_valid_ = false;
+    int32_t tx_last_yaw_ = 0;
+    int32_t tx_last_pitch_ = 0;
     Data_Save data_ahead_, data_behind_;
     bool has_valid_sample_ = false;
     std::chrono::steady_clock::time_point last_receive_time_;  // 看门狗：上次收到数据的时间
     std::atomic<bool> serial_quit;                        // 串口退出标准采集
+
+    void LimitCommandAngles(struct Data_Get &data);
 };
 }
 /*--------------- serial data transmission ----------------*/

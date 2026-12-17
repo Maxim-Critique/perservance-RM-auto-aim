@@ -15,6 +15,12 @@
 namespace {
 
 constexpr std::size_t kFeedbackMedianWindow = 5;
+// The 14-Dec logs have no command-angle columns, so use their measured
+// target/lost-search jumps as a conservative ceiling. This packet-level
+// limiter is intentionally tighter and also covers paths that bypass
+// AutoArmor's model slew (lost/suppressed transitions and USB).
+constexpr double kTxMaxYawStepDeg = 12.0;
+constexpr double kTxMaxPitchStepDeg = 9.0;
 
 // A short median filter removes isolated electrical-control feedback spikes
 // without introducing the phase lag of an EKF.  Yaw is treated as circular so
@@ -319,10 +325,62 @@ void SerialPort::Query(Data_Save &ds,const time_point &t){
         data_ahead_.camera_roll_angle, data_behind_.camera_roll_angle);
 }
 
-void SerialPort::SendData(const struct Data_Get &data)
+void SerialPort::LimitCommandAngles(struct Data_Get &data)
+{
+    std::lock_guard<std::mutex> lock(tx_mutex_);
+    const auto decode_i32 = [&](std::size_t offset) {
+        const uint32_t value =
+            (static_cast<uint32_t>(data.raw_data[offset]) << 24) |
+            (static_cast<uint32_t>(data.raw_data[offset + 1]) << 16) |
+            (static_cast<uint32_t>(data.raw_data[offset + 2]) << 8) |
+            static_cast<uint32_t>(data.raw_data[offset + 3]);
+        return static_cast<int32_t>(value);
+    };
+    const auto encode_i32 = [&](std::size_t offset, int32_t value) {
+        data.raw_data[offset] = static_cast<u_char>((value >> 24) & 0xff);
+        data.raw_data[offset + 1] = static_cast<u_char>((value >> 16) & 0xff);
+        data.raw_data[offset + 2] = static_cast<u_char>((value >> 8) & 0xff);
+        data.raw_data[offset + 3] = static_cast<u_char>(value & 0xff);
+    };
+
+    const int32_t desired_yaw = decode_i32(2);
+    const int32_t desired_pitch = decode_i32(6);
+    if(!tx_command_valid_){
+        // The first feedback sample is a better seed than zero; if no sample
+        // exists yet, zero is safe and the command ramps from there.
+        if(has_valid_sample_ && std::isfinite(data_behind_.camera_yaw_angle) &&
+           std::isfinite(data_behind_.camera_pitch_angle)){
+            tx_last_yaw_ = static_cast<int32_t>(std::lround(
+                tools::R2D(data_behind_.camera_yaw_angle) * 1e4));
+            tx_last_pitch_ = static_cast<int32_t>(std::lround(
+                tools::R2D(data_behind_.camera_pitch_angle) * 1e4));
+        }
+        tx_command_valid_ = true;
+    }
+
+    const double desired_yaw_deg = desired_yaw * 1e-4;
+    const double last_yaw_deg = tx_last_yaw_ * 1e-4;
+    const double yaw_delta = std::remainder(
+        desired_yaw_deg - last_yaw_deg, 360.0);
+    const double limited_yaw_deg = last_yaw_deg + std::clamp(
+        yaw_delta, -kTxMaxYawStepDeg, kTxMaxYawStepDeg);
+    const double last_pitch_deg = tx_last_pitch_ * 1e-4;
+    const double limited_pitch_deg = last_pitch_deg + std::clamp(
+        desired_pitch * 1e-4 - last_pitch_deg,
+        -kTxMaxPitchStepDeg, kTxMaxPitchStepDeg);
+    tx_last_yaw_ = static_cast<int32_t>(std::lround(
+        std::remainder(limited_yaw_deg, 360.0) * 1e4));
+    tx_last_pitch_ = static_cast<int32_t>(std::lround(
+        limited_pitch_deg * 1e4));
+    encode_i32(2, tx_last_yaw_);
+    encode_i32(6, tx_last_pitch_);
+}
+
+void SerialPort::SendData(struct Data_Get &data)
 {
     std::size_t sent = 0;
     bool ok = true;
+    LimitCommandAngles(data);
     while(sent < static_cast<std::size_t>(data.size)){
         int active_fd;
         {

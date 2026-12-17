@@ -1,6 +1,17 @@
+Runtime:
+  # Maximum host work-loop frequency. 0 disables host-side pacing so the
+  # camera/vision/control pipeline can run at its natural rate (target ~100
+  # FPS when the camera reports its configured 165 FPS stream). Set 60.0 for
+  # a deliberate 60 Hz safety/stability test.
+  max_loop_hz: 0.0
+
 Camera:
   exposure_armor: 2500 
   exposure_buff: 2000 
+  # Requested HikRobot AcquisitionFrameRate. The runtime logs the SDK's
+  # ResultingFrameRate; if it is near 24 FPS, inspect trigger/USB state rather
+  # than tuning the vision loop.
+  frame_rate: 165.0
   camera_matrix: [2374.583734143874, 0, 700.7026376077414, 0, 2357.597221612343, 525.4234008238891, 0, 0, 1]
   distort_coeffs: [-0.0196, 0.124545410117226, 0, 0, 0]
   show: 1
@@ -80,6 +91,10 @@ Control:
   # or the electrical-control code is not trustworthy.
   stable_yaw_rate_deg_s: 150.0
   stable_pitch_rate_deg_s: 90.0
+  # Hard cap for one recovery step, including after a long camera/serial gap.
+  command_slew_max_interval_s: 0.05
+  # SerialPort applies an additional packet-level wire cap of 12° yaw / 9°
+  # pitch, including zeroing and auxiliary-USB paths.
 
 Planer:
   max_yaw_acc: 100
@@ -90,6 +105,19 @@ Planer:
   # true: follow the model armor matched to a real detection;
   # false: legacy behavior, always choose the nearest synthetic armor.
   prefer_tracked_armor: true
+
+# Spatial aiming tolerance and preview-point hold policy.  The hit point is
+# evaluated in the selected armor plane in metres, not in image pixels:
+# disk(hit_point, 0.03 m) must fit inside the armor rectangle dilated by 0.06 m.
+# A new preview point may move by at most 0.08 m per action loop.  The planned
+# velocity is not additionally smoothed here; existing safe angular-rate and
+# serial packet limits remain the final safety layers.
+Aim:
+  hit_circle_radius_m: 0.03
+  armor_tolerance_radius_m: 0.06
+  max_preview_point_step_m: 0.08
+  default_plate_half_width_m: 0.065
+  plate_half_height_m: 0.025
 
 EKF:
   ProcessNoise:

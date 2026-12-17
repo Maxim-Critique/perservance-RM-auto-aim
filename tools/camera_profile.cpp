@@ -30,8 +30,20 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
             return;
         }
         writer_ << std::fixed << std::setprecision(3);
-        writer_ << "# camera_profile_version=6\n";
+        writer_ << "# camera_profile_version=8\n";
         writer_ << "# duration_s=" << duration_s_ << "\n";
+        writer_ << "# time_unit_ms=steady_clock wall-time duration\n";
+        writer_ << "# rate_unit_fps=frames-or-loops per second\n";
+        writer_ << "# stage_rate_hz=1000 / *_ms when the stage duration is nonzero\n";
+        writer_ << "# pipeline=camera_query->serial_query->recorder->autoaim->vision_aux->state->nav->serial_send->display\n";
+        writer_ << "# detector_stages=find_light,find_armor,extract_numbers,classify,visualize,solve_pnp,ekf,planner\n";
+        writer_ << "# loop_interval_ms=between consecutive loop starts; includes idle/logging gaps\n";
+        writer_ << "# record_ms=video Recorder::record duration; profile-file I/O is visible in loop_interval_ms\n";
+        writer_ << "# tx_yaw_step_cap_deg=12.000\n";
+        writer_ << "# tx_pitch_step_cap_deg=9.000\n";
+        writer_ << "# aim_hit_circle_radius_m=0.030\n";
+        writer_ << "# aim_armor_tolerance_radius_m=0.060\n";
+        writer_ << "# max_preview_point_step_m=0.080\n";
         writer_ << "# tab-separated; one row per action loop\n";
         writer_ << "elapsed_ms\tframe_index\tframe_age_ms\t"
                    "camera_query_ms\tserial_query_ms\trecord_ms\t"
@@ -57,7 +69,22 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
                    "tangent_speed_mps\ttangent_speed_avg_3s_mps\t"
                    "lost_search_omega_deg_s\t"
                    "command_yaw_rate_limit_deg_s\t"
-                   "command_pitch_rate_limit_deg_s\tstate_mode\n";
+                   "command_pitch_rate_limit_deg_s\traw_preview_x_m\t"
+                   "raw_preview_y_m\traw_preview_z_m\t"
+                   "applied_preview_x_m\tapplied_preview_y_m\t"
+                   "applied_preview_z_m\tpreview_step_m\t"
+                   "preview_speed_mps\taim_tolerance_distance_m\t"
+                   "aim_tolerance_pass\tpreview_point_held\t"
+                   "preview_update_reason\t"
+                   "loop_total_ms\tloop_interval_ms\tloop_fps\t"
+                   "capture_fps_total\tconsume_fps_total\t"
+                   "overwritten_fps_total\tloop_fps_1s\t"
+                   "capture_fps_1s\tconsume_fps_1s\t"
+                   "overwritten_fps_1s\tcapture_get_avg_ms\t"
+                   "capture_convert_avg_ms\tcamera_frame_available\t"
+                   "autoaim_ms\tvision_aux_ms\tstate_ms\t"
+                   "nav_subscribe_ms\tserial_send_ms\t"
+                   "display_draw_ms\tdisplay_wait_ms\tstate_mode\n";
         writer_.flush();
         tools::logger()->info("Camera profile: writing {}", path_);
     } catch (const std::exception &error) {
@@ -129,7 +156,20 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  double lost_search_omega_deg_s,
                                  double command_yaw_rate_limit_deg_s,
                                  double command_pitch_rate_limit_deg_s,
-                                 const std::string &state_mode) {
+                                 double raw_preview_x_m,
+                                 double raw_preview_y_m,
+                                 double raw_preview_z_m,
+                                 double applied_preview_x_m,
+                                 double applied_preview_y_m,
+                                 double applied_preview_z_m,
+                                 double preview_step_m,
+                                 double preview_speed_mps,
+                                 double aim_tolerance_distance_m,
+                                 bool aim_tolerance_pass,
+                                 bool preview_point_held,
+                                 int preview_update_reason,
+                                 const std::string &state_mode,
+                                 const FrameTiming &timing) {
     if (!writer_.is_open()) return;
     const double elapsed_s = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - start_time_).count();
@@ -193,11 +233,60 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << lost_search_omega_deg_s << '\t'
             << command_yaw_rate_limit_deg_s << '\t'
             << command_pitch_rate_limit_deg_s << '\t'
+            << raw_preview_x_m << '\t'
+            << raw_preview_y_m << '\t'
+            << raw_preview_z_m << '\t'
+            << applied_preview_x_m << '\t'
+            << applied_preview_y_m << '\t'
+            << applied_preview_z_m << '\t'
+            << preview_step_m << '\t'
+            << preview_speed_mps << '\t'
+            << aim_tolerance_distance_m << '\t'
+            << (aim_tolerance_pass ? 1 : 0) << '\t'
+            << (preview_point_held ? 1 : 0) << '\t'
+            << preview_update_reason << '\t'
+            << timing.loop_total_ms << '\t'
+            << timing.loop_interval_ms << '\t'
+            << timing.loop_fps << '\t'
+            << timing.capture_fps_total << '\t'
+            << timing.consume_fps_total << '\t'
+            << timing.overwritten_fps_total << '\t'
+            << timing.loop_fps_1s << '\t'
+            << timing.capture_fps_1s << '\t'
+            << timing.consume_fps_1s << '\t'
+            << timing.overwritten_fps_1s << '\t'
+            << timing.capture_get_avg_ms << '\t'
+            << timing.capture_convert_avg_ms << '\t'
+            << (timing.camera_frame_available ? 1 : 0) << '\t'
+            << timing.autoaim_ms << '\t'
+            << timing.vision_aux_ms << '\t'
+            << timing.state_ms << '\t'
+            << timing.nav_subscribe_ms << '\t'
+            << timing.serial_send_ms << '\t'
+            << timing.display_draw_ms << '\t'
+            << timing.display_wait_ms << '\t'
             << state_mode << '\n';
     ++records_;
     // Keep the file useful if the process is stopped or power is removed,
     // without forcing a flush on every camera frame.
     if ((records_ & 63U) == 0U) writer_.flush();
+}
+
+void CameraProfileWriter::RecordCameraTimeout(std::uint64_t frame_index,
+                                              double loop_total_ms,
+                                              double loop_interval_ms,
+                                              double camera_query_ms) {
+    if (!writer_.is_open()) return;
+    const double elapsed_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - start_time_).count();
+    if (elapsed_s > duration_s_) return;
+    writer_ << "# event=CAMERA_TIMEOUT\t"
+            << "elapsed_ms=" << elapsed_s * 1000.0 << '\t'
+            << "frame_index=" << frame_index << '\t'
+            << "loop_total_ms=" << loop_total_ms << '\t'
+            << "loop_interval_ms=" << loop_interval_ms << '\t'
+            << "camera_query_ms=" << camera_query_ms << '\n';
+    writer_.flush();
 }
 
 }  // namespace tools
