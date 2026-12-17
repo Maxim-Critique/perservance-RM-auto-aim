@@ -345,6 +345,7 @@ void SerialPort::LimitCommandAngles(struct Data_Get &data)
 
     const int32_t desired_yaw = decode_i32(2);
     const int32_t desired_pitch = decode_i32(6);
+    const uint8_t found = data.raw_data[18];
     if(!tx_command_valid_){
         // The first feedback sample is a better seed than zero; if no sample
         // exists yet, zero is safe and the command ramps from there.
@@ -356,6 +357,20 @@ void SerialPort::LimitCommandAngles(struct Data_Get &data)
                 tools::R2D(data_behind_.camera_pitch_angle) * 1e4));
         }
         tx_command_valid_ = true;
+    }
+
+    // A normal target reacquisition starts a new host-owned command stream.
+    // Re-seed the packet limiter from the latest filtered feedback instead of
+    // replaying the last search/suppressed angle in 9° steps. This complements
+    // AutoArmor's slew-state rebase and removes the observed vertical catch-up
+    // ramp after LostSearch -> MainTrack.
+    if(found == 1 && tx_last_found_ != 1 && has_valid_sample_ &&
+       std::isfinite(data_behind_.camera_yaw_angle) &&
+       std::isfinite(data_behind_.camera_pitch_angle)){
+        tx_last_yaw_ = static_cast<int32_t>(std::lround(
+            tools::R2D(data_behind_.camera_yaw_angle) * 1e4));
+        tx_last_pitch_ = static_cast<int32_t>(std::lround(
+            tools::R2D(data_behind_.camera_pitch_angle) * 1e4));
     }
 
     const double desired_yaw_deg = desired_yaw * 1e-4;
@@ -374,6 +389,7 @@ void SerialPort::LimitCommandAngles(struct Data_Get &data)
         limited_pitch_deg * 1e4));
     encode_i32(2, tx_last_yaw_);
     encode_i32(6, tx_last_pitch_);
+    tx_last_found_ = found;
 }
 
 void SerialPort::SendData(struct Data_Get &data)

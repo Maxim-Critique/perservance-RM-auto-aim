@@ -12,7 +12,7 @@ Ubuntu 虚拟机中常用路径：~/rm_projects/yiheng_autoaim_2026（以虚拟�
 推送远程：userfork = https://github.com/Maxim-Critique/perservance-RM-auto-aim.git
 其他远程：origin 曾指向同伴/原仓库，不要把 origin 当作用户上传目标。
 
-截至 2026-12-17，工作区还有未提交改动。它们是本轮“可选/不限频主循环、相机帧率与设备选择修复、抑制控制突跳、串口最终限幅、记录限幅参数、命中圆容差和预瞄点保持”的代码和文档修改，尚未在 Ubuntu 虚拟机完成新的 CMake 编译。因此不能把这些改动描述成“已编译通过”。已提交的 8339c5b 基线此前在用户环境中可构建；本轮改动需要重新验证。
+截至 2026-12-17，工作区还有未提交改动。它们是本轮“可选/不限频主循环、相机帧率与设备选择修复、抑制控制突跳、串口最终限幅、命中圆容差和预瞄点保持、5 秒视觉脱锁租约、重新锁定俯仰重置和 version 9 诊断日志”的代码和文档修改，尚未在 Ubuntu 虚拟机完成新的 CMake 编译。因此不能把这些改动描述成“已编译通过”。已提交的 8339c5b 基线此前在用户环境中可构建；本轮改动需要重新验证。
 
 当前未提交文件（开始工作时以 git status 为准）：
 - Backbone/include/AutoArmor.h
@@ -24,6 +24,8 @@ Ubuntu 虚拟机中常用路径：~/rm_projects/yiheng_autoaim_2026（以虚拟�
 - io/src/SerialPort.cpp
 - text.yaml
 - tools/camera_profile.cpp
+- tools/camera_profile.hpp
+- docs/AI_PROJECT_HANDOFF.md
 - docs/电控待修改记录_2026-12-16.txt
 
 不要擅自执行 git reset --hard、git checkout、git clean 或覆盖用户改动。除非用户明确要求，不要自动 commit/push。开始时必须运行：
@@ -69,8 +71,8 @@ Ubuntu 虚拟机中常用路径：~/rm_projects/yiheng_autoaim_2026（以虚拟�
 - io/include/SerialPort.h、io/src/SerialPort.cpp：21 字节串口收发、反馈拆包、反馈中值滤波、发送前最终角度限幅。
 - Armor/src/：PnP、EKF、目标和装甲板匹配。
 - Armor/src/peer*、Armor/include/peer*：同伴仓库的纯视觉检测实现。
-- tools/camera_profile.cpp：camera_profile_version=8 日志格式，发送限幅、预瞄点和全流程耗时元数据。
-- tools/camera_profile.hpp：camera profile version 8 的预瞄点/容差和流水线计时字段声明。
+- tools/camera_profile.cpp：camera_profile_version=9 日志格式，发送限幅、预瞄点、脱锁租约、俯仰误差和全流程耗时元数据。
+- tools/camera_profile.hpp：camera profile version 9 的控制状态、脱锁租约、俯仰误差和流水线计时字段声明。
 - text.yaml：运行时配置；不要只改代码而忘记同步配置。
 - docs/电控待修改记录_2026-12-16.txt：H7 只读检查结果和建议，禁止把它当成已经修改 H7 的证据。
 - docs/H7_AUTO_AIM_GATE_PATCH.txt：H7 后续人工修复说明。
@@ -98,7 +100,7 @@ text.yaml 当前关键值（以文件实际内容为最终准）：
 - Aim.hit_circle_radius_m: 0.03；Aim.armor_tolerance_radius_m: 0.06；Aim.max_preview_point_step_m: 0.08。命中点的 3 cm 圆必须完全落在装甲板投影矩形外扩 6 cm 的容差区域内；预瞄点更换时空间位移最多 8 cm。
 - Aim.default_plate_half_width_m: 0.065、Aim.plate_half_height_m: 0.025；检测到大装甲板时主机暂存半宽 0.115 m。预瞄点速度不在此处增加额外跳变滤波，仍受既有安全角速度和串口限幅约束。
 - Track.redetect_cycle_frames: 6，active_frames: 2，max_prediction_hold_s: 0.50。
-- Track.lost_search_span_deg: 10，lost_search_speed_deg_s: 10，motion_window_s: 3，lost_search_reverse_fraction: 0.5；max_rate 90，max_accel 360，adaptive_distance_gain 0.8，timeout 2.5，mismatch_grace 2（完整键名以 text.yaml 为准）。
+- Track.lost_search_span_deg: 10，lost_search_speed_deg_s: 10，motion_window_s: 3，lost_search_reverse_fraction: 0.5；max_rate 90，max_accel 360，adaptive_duration 5，min_duration 5，timeout 5，reacquire_confirm_frames 3。搜索期间持续 `found=2/fire=0`，完整键名以 text.yaml 为准。
 - Planer.prefer_tracked_armor: true；max_model_observation_error_m: 0.15，max_command_model_observation_error_m: 0.75。
 - Transmit.compensate_pitch: 0.8，compensate_yaw: 0.4，predict_time: 0.07。
 - 当前 text.yaml 的 Transmit.enable_fire=true、fire_simulation=true。这是当前代码状态，不等于 H7 已开放射击；任何改变开火行为、绕过 fire/found/看门狗门控的操作都必须先取得用户明确授权并记录安全风险。模拟字段与真实 tx_fire 分开。
@@ -124,7 +126,7 @@ text.yaml 当前关键值（以文件实际内容为最终准）：
 7. 串口接收：支持流式拆包、半帧、多帧、错位帧头、fd 重连和反馈时间戳插值；Query 改为非阻塞，避免多秒排队等待。
 8. 中值滤波：反馈 yaw/pitch 使用 5 点轻量中值滤波，yaw 按圆周角处理；日志保留 raw/filtered 差异。
 9. 显示/相机：只在 imshow 前缩放，关闭姿态白底窗口；侧面 USB 相机默认禁用。
-10. 性能诊断：camera_profile 已升级到 version 8，包含阶段耗时、总循环/帧间隔/FPS、相机 SDK 获取与转换平均耗时、frame age、detect/predict、模型一致性、选板、帧相位、LostSearch、反馈 raw/filtered、目标角/发送角、预瞄点保持和几何容差字段。
+10. 性能诊断：camera_profile 已升级到 version 9，包含阶段耗时、总循环/帧间隔/FPS、相机 SDK 获取与转换平均耗时、frame age、detect/predict、模型一致性、选板、帧相位、LostSearch 租约、反馈 raw/filtered、目标角/发送角、command_found/fire、俯仰误差、预瞄点保持和几何容差字段。
 
 ======================================================================
 六、本轮尚未提交的代码改动（必须先编译再评价）
@@ -158,13 +160,20 @@ D. 日志和配置：
 - text.yaml 增加 Runtime.max_loop_hz 和 Control.command_slew_max_interval_s 说明。
 - camera_profile.cpp 头部记录 tx_yaw_step_cap_deg=12.000 和 tx_pitch_step_cap_deg=9.000。
 
-E. 命中容差和预瞄点：
+E. 2026-12-17 直连 USB 后的俯仰/脱锁稳定性修改（未编译）：
+- `Track.lost_search_min_duration_s` 和 `lost_search_timeout_s` 默认为 5 s；搜索在 ±10° 内连续折返，不再到边界后跳回原点。
+- 3 秒平均径向距离/切向速度仍用于反向搜索；自适应速度覆盖整个 5 s 租约。搜索期间固定最后有效目标俯仰，仅改变 yaw，持续发送 `found=2`、`fire=0`。
+- 模型不一致不再终止已经开始的视觉搜索租约；重新出现目标需连续 3 帧一致才退出搜索。5 s 耗尽后进入安全抑制，设置 exhausted 标志避免无限重启扫描。
+- 重新锁定时 `AutoArmor` 的斜率状态和 `SerialPort` 的 12°/9° 写线限幅器都从最新滤波反馈重置，防止旧俯仰命令在数百毫秒内逐包追赶。
+- camera profile version 9 新增 `lost_search_elapsed_s`、`lost_search_reacquire_streak`、`command_found`、`command_fire`、`pitch_target_feedback_error_deg` 和 `pitch_command_target_error_deg`。
+
+F. 命中容差和预瞄点：
 - ArmorPlanner 的调试信息增加命中时刻和选中合成装甲板的 predict_yaw，供主机把命中射线与装甲板平面相交。
 - AutoArmor 在装甲板平面计算预测命中点；把装甲板矩形按 0.06 m 外扩后，要求半径 0.03 m 的命中圆完全落在其中。该判定以米为单位，不使用随距离变化的像素阈值。
 - 若上一帧实际预瞄点仍在当前容差区域内，保持上一帧 target/manage yaw 和 pitch，不重新抖动预瞄点；目标丢失、模式切换或几何无效时清空保持状态。
 - 当必须改变预瞄点时，在三维空间把每轮位移限制为最多 0.08 m；规划速度本身不增加新的跳变滤波，既有角速度/串口安全上限继续保留。
 - 保持期间仍用规划器的原始 target yaw 更新三秒运动历史，不能把保持后的 yaw 当成目标静止；同一条保持射线在移动装甲板上的新交点会回写 applied point，再计算下一次 8 cm 步长。
-- camera_profile_version=8 保留 version 7 的 raw/applied preview point、preview_step、preview_speed、aim_tolerance_distance/pass、hold 和 update_reason 字段，并新增 loop_total/interval/fps、累计和最近 1 s 的 capture/consume/overwrite fps、capture_get/convert 平均耗时、camera_frame_available、autoaim/vision_aux/state/nav_subscribe/serial_send/display_draw/display_wait 耗时。文件头同时说明 `stage_rate_hz=1000 / *_ms`，便于直接得到各阶段处理速度；相机无帧时写 `# event=CAMERA_TIMEOUT` 事件行。update_reason：0 无效、1 初始化、2 容差保持、3 未超步长更新、4 触发 8 cm 步长限制。
+- camera_profile_version=9 保留 version 8 的 raw/applied preview point、preview_step、preview_speed、aim_tolerance_distance/pass、hold 和 update_reason 字段，并新增 loop_total/interval/fps、累计和最近 1 s 的 capture/consume/overwrite fps、capture_get/convert 平均耗时、camera_frame_available、autoaim/vision_aux/state/nav_subscribe/serial_send/display_draw/display_wait 耗时、脱锁租约、command_found/fire 和俯仰误差。文件头同时说明 `stage_rate_hz=1000 / *_ms`，便于直接得到各阶段处理速度；相机无帧时写 `# event=CAMERA_TIMEOUT` 事件行。update_reason：0 无效、1 初始化、2 容差保持、3 未超步长更新、4 触发 8 cm 步长限制。
 
 这些改动当前只有静态 diff 证据。下一步必须在 Ubuntu 做 CMake 配置、编译和启动测试，尤其要检查 SendData 非 const 改动是否影响所有调用点、raw_data 偏移是否与协议一致，以及 SerialPort 与 Query 的并发锁是否安全。
 
@@ -334,4 +343,4 @@ Ubuntu/实机下拉：
 - 当前 commit、未提交文件和下一步命令；
 - 如果涉及 H7，明确“仅记录建议，未修改 H7 源码”。
 
-当前最重要的待办不是继续堆视觉算法，而是：先在 Ubuntu 编译本轮未提交改动；启动时确认相机 `ResultingFrameRate`，在 `Runtime.max_loop_hz=0` 下验证约 100 FPS；再用 camera_profile_version=8 实机确认每帧全流程耗时、12/9 度线缆限幅、3 cm 命中圆/6 cm 容差判定、8 cm 预瞄点步长、MainTrack/LostSearch 转换和约 1 s vision stall；之后才决定是否调整控制参数或请求电控修改。
+当前最重要的待办不是继续堆视觉算法，而是：先在 Ubuntu 编译本轮未提交改动；启动时确认相机 `ResultingFrameRate`，在 `Runtime.max_loop_hz=0` 下验证约 100 FPS；再用 camera_profile_version=9 实机确认每帧全流程耗时、12/9 度线缆限幅、3 cm 命中圆/6 cm 容差判定、8 cm 预瞄点步长、5 s LostSearch 租约、俯仰重捕获误差和约 1 s vision stall；之后才决定是否调整控制参数或请求电控修改。

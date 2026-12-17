@@ -55,6 +55,9 @@ public:
         bool lost_search_active = false;
         int lost_search_direction = 0;
         double lost_search_yaw_deg = 0.0;
+        // Time and confirmation state of the host-owned lost-search lease.
+        double lost_search_elapsed_s = 0.0;
+        int lost_search_reacquire_streak = 0;
         // Three-second motion summary used by adaptive lost-target search.
         // 0=auto, 1=gear A, 2=gear B, 3=host-side stable profile.
         // The stable profile is independent of the remote switch because the
@@ -119,6 +122,8 @@ private:
     int DetermineLostSearchDirection() const;
     bool BeginLostSearch(const Data_Save &ds);
     bool SendLostSearch(const Data_Save &ds, Data_Get &dg);
+    double LostSearchElapsedSeconds(const time_point &timestamp) const;
+    void ResetCommandSlewToFeedback(const Data_Save &ds);
     void ApplyCommandSlew(
         double desired_yaw_deg,
         double desired_pitch_deg,
@@ -193,13 +198,19 @@ private:
     double lost_search_min_gain_ = 0.30;
     double lost_search_max_rate_deg_s_ = 90.0;
     double lost_search_max_accel_deg_s2_ = 360.0;
-    double lost_search_adaptive_duration_s_ = 0.80;
-    double lost_search_timeout_s_ = 2.50;
+    double lost_search_adaptive_duration_s_ = 5.0;
+    double lost_search_min_duration_s_ = 5.0;
+    double lost_search_timeout_s_ = 5.0;
     double lost_search_last_omega_rad_s_ = 0.0;
     double lost_search_radial_distance_m_ = 0.0;
     double lost_search_tangent_speed_mps_ = 0.0;
     bool lost_search_motion_valid_ = false;
     int lost_search_sweep_count_ = 0;
+    bool lost_search_exhausted_ = false;
+    int lost_search_reacquire_confirm_frames_ = 3;
+    int lost_search_reacquire_streak_ = 0;
+    double lost_search_pitch_deg_ = 0.0;
+    bool lost_search_pitch_valid_ = false;
 
     // The current USB feedback protocol does not expose the remote switch
     // position/Gimbal_Mode. Keep the selected electrical-control profile
@@ -235,6 +246,8 @@ private:
     double applied_preview_target_yaw_ = 0.0;
     double applied_preview_target_pitch_ = 0.0;
     double applied_preview_manage_yaw_ = 0.0;
+    double last_valid_target_pitch_deg_ = 0.0;
+    bool has_last_valid_target_pitch_ = false;
     bool has_last_command_ = false;
     double last_command_yaw_deg_ = 0.0;
     double last_command_pitch_deg_ = 0.0;

@@ -68,12 +68,16 @@ Track:
   lost_search_min_gain: 0.30
   lost_search_max_rate_deg_s: 90.0
   lost_search_max_accel_deg_s2: 360.0
-  lost_search_adaptive_duration_s: 0.80
-  # Two bounded 10° passes (outward and return) give a stationary target a
-  # chance to re-enter the image without recreating the old endless spin.
-  lost_search_timeout_s: 2.50
-  # Do not cancel an active reverse search because of one or two bad armor
-  # associations. Fire remains disabled while this grace period is used.
+  # Keep the reverse-speed estimate active for the complete recovery lease.
+  lost_search_adaptive_duration_s: 5.00
+  # A lost target keeps a vision-owned, fire-disabled recovery command for at
+  # least five seconds. The trajectory bounces inside the bounded span.
+  lost_search_min_duration_s: 5.00
+  lost_search_timeout_s: 5.00
+  # Require consecutive consistent frames before leaving the search lease.
+  lost_search_reacquire_confirm_frames: 3
+  # Retained as a diagnostic counter; it no longer hands control back to the
+  # electrical-control hold state while the search lease is active.
   model_mismatch_grace_frames: 2
 
 # The current 21-byte USB feedback frame does not contain the remote switch

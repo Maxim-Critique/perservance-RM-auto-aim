@@ -3,6 +3,7 @@
 #pragma once
 #include <thread>
 #include <atomic>
+#include <cstdint>
 #include <iostream>
 #include <opencv2/opencv.hpp>
 #include "Base.h"
@@ -37,6 +38,7 @@ private:
     mutable std::mutex fd_mutex_;
     std::mutex tx_mutex_;
     bool tx_command_valid_ = false;
+    uint8_t tx_last_found_ = 0;
     int32_t tx_last_yaw_ = 0;
     int32_t tx_last_pitch_ = 0;
     Data_Save data_ahead_, data_behind_;

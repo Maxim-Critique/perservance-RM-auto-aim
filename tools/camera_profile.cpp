@@ -30,7 +30,7 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
             return;
         }
         writer_ << std::fixed << std::setprecision(3);
-        writer_ << "# camera_profile_version=8\n";
+        writer_ << "# camera_profile_version=9\n";
         writer_ << "# duration_s=" << duration_s_ << "\n";
         writer_ << "# time_unit_ms=steady_clock wall-time duration\n";
         writer_ << "# rate_unit_fps=frames-or-loops per second\n";
@@ -59,17 +59,22 @@ CameraProfileWriter::CameraProfileWriter(const std::string &project_root,
                    "target_yaw_deg\ttarget_pitch_deg\tmanage_yaw_deg\t"
                    "observed_yaw_deg\t"
                    "command_yaw_deg\tcommand_pitch_deg\t"
+                   "command_found\tcommand_fire\t"
                    "feedback_raw_yaw_deg\tfeedback_raw_pitch_deg\t"
                    "feedback_filtered_yaw_deg\tfeedback_filtered_pitch_deg\t"
                    "selection_offset_m\tmodel_observation_error_m\t"
                    "safety_suppressed\ttracking_frame_phase\t"
                    "lost_search_active\tlost_search_direction\t"
-                   "lost_search_yaw_deg\tcontrol_profile\t"
+                   "lost_search_yaw_deg\tlost_search_elapsed_s\t"
+                   "lost_search_reacquire_streak\tcontrol_profile\t"
                    "radial_distance_m\tradial_distance_avg_3s_m\t"
                    "tangent_speed_mps\ttangent_speed_avg_3s_mps\t"
                    "lost_search_omega_deg_s\t"
                    "command_yaw_rate_limit_deg_s\t"
-                   "command_pitch_rate_limit_deg_s\traw_preview_x_m\t"
+                   "command_pitch_rate_limit_deg_s\t"
+                   "pitch_target_feedback_error_deg\t"
+                   "pitch_command_target_error_deg\t"
+                   "raw_preview_x_m\t"
                    "raw_preview_y_m\traw_preview_z_m\t"
                    "applied_preview_x_m\tapplied_preview_y_m\t"
                    "applied_preview_z_m\tpreview_step_m\t"
@@ -137,6 +142,8 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  double observed_yaw_deg,
                                  double command_yaw_deg,
                                  double command_pitch_deg,
+                                  int command_found,
+                                  int command_fire,
                                  double feedback_raw_yaw_deg,
                                  double feedback_raw_pitch_deg,
                                  double feedback_filtered_yaw_deg,
@@ -148,6 +155,8 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  bool lost_search_active,
                                  int lost_search_direction,
                                  double lost_search_yaw_deg,
+                                  double lost_search_elapsed_s,
+                                  int lost_search_reacquire_streak,
                                  int control_profile,
                                  double radial_distance_m,
                                  double radial_distance_avg_3s_m,
@@ -156,6 +165,8 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
                                  double lost_search_omega_deg_s,
                                  double command_yaw_rate_limit_deg_s,
                                  double command_pitch_rate_limit_deg_s,
+                                  double pitch_target_feedback_error_deg,
+                                  double pitch_command_target_error_deg,
                                  double raw_preview_x_m,
                                  double raw_preview_y_m,
                                  double raw_preview_z_m,
@@ -214,6 +225,8 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << observed_yaw_deg << '\t'
             << command_yaw_deg << '\t'
             << command_pitch_deg << '\t'
+            << command_found << '\t'
+            << command_fire << '\t'
             << feedback_raw_yaw_deg << '\t'
             << feedback_raw_pitch_deg << '\t'
             << feedback_filtered_yaw_deg << '\t'
@@ -225,6 +238,8 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << (lost_search_active ? 1 : 0) << '\t'
             << lost_search_direction << '\t'
             << lost_search_yaw_deg << '\t'
+            << lost_search_elapsed_s << '\t'
+            << lost_search_reacquire_streak << '\t'
             << control_profile << '\t'
             << radial_distance_m << '\t'
             << radial_distance_avg_3s_m << '\t'
@@ -233,6 +248,8 @@ void CameraProfileWriter::Record(std::uint64_t frame_index,
             << lost_search_omega_deg_s << '\t'
             << command_yaw_rate_limit_deg_s << '\t'
             << command_pitch_rate_limit_deg_s << '\t'
+            << pitch_target_feedback_error_deg << '\t'
+            << pitch_command_target_error_deg << '\t'
             << raw_preview_x_m << '\t'
             << raw_preview_y_m << '\t'
             << raw_preview_z_m << '\t'

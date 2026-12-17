@@ -425,6 +425,12 @@ int main()
         frame_timing.display_draw_ms = frame_display_draw_ms;
         frame_timing.display_wait_ms = frame_display_wait_ms;
         const auto command_angles = DecodeControlAngles(dg);
+        const double feedback_pitch_deg = tools::R2D(
+            ds.camera_pitch_angle);
+        const double pitch_target_feedback_error_deg =
+            frame_stage_profile.target_pitch_deg - feedback_pitch_deg;
+        const double pitch_command_target_error_deg =
+            command_angles.pitch_deg - frame_stage_profile.target_pitch_deg;
         camera_profile.Record(
             profile_frame_index++, frame_age_ms,
             frame_camera_query_ms, frame_serial_query_ms, frame_record_ms,
@@ -457,6 +463,8 @@ int main()
              frame_stage_profile.observed_yaw_deg,
              command_angles.yaw_deg,
              command_angles.pitch_deg,
+              static_cast<int>(dg.raw_data[18]),
+              static_cast<int>(dg.raw_data[19]),
              tools::R2D(ds.raw_camera_yaw_angle),
              tools::R2D(ds.raw_camera_pitch_angle),
              tools::R2D(ds.camera_yaw_angle),
@@ -468,6 +476,8 @@ int main()
              frame_stage_profile.lost_search_active,
              frame_stage_profile.lost_search_direction,
              frame_stage_profile.lost_search_yaw_deg,
+              frame_stage_profile.lost_search_elapsed_s,
+              frame_stage_profile.lost_search_reacquire_streak,
              frame_stage_profile.control_profile,
              frame_stage_profile.radial_distance_m,
              frame_stage_profile.radial_distance_avg_3s_m,
@@ -476,6 +486,8 @@ int main()
              frame_stage_profile.lost_search_omega_deg_s,
              frame_stage_profile.command_yaw_rate_limit_deg_s,
              frame_stage_profile.command_pitch_rate_limit_deg_s,
+              pitch_target_feedback_error_deg,
+              pitch_command_target_error_deg,
              frame_stage_profile.raw_preview_x_m,
              frame_stage_profile.raw_preview_y_m,
              frame_stage_profile.raw_preview_z_m,

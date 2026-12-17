@@ -122,6 +122,10 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         command_yaw_rate_limit_deg_s_;
     last_stage_profile_.command_pitch_rate_limit_deg_s =
         command_pitch_rate_limit_deg_s_;
+    last_stage_profile_.lost_search_elapsed_s =
+        LostSearchElapsedSeconds(ds.timestamp);
+    last_stage_profile_.lost_search_reacquire_streak =
+        lost_search_reacquire_streak_;
     last_stage_profile_.radial_distance_avg_3s_m =
         last_motion_summary_.radial_distance_avg_m;
     last_stage_profile_.tangent_speed_avg_3s_mps =
@@ -146,7 +150,9 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         ResetTrackingMotion();
         ResetPreviewPoint();
         has_last_command_ = false;
+        has_last_valid_target_pitch_ = false;
         EndLostSearch();
+        lost_search_exhausted_ = false;
         model_mismatch_streak_ = 0;
         prediction_blocked_ = false;
         last_mode_ = ds.armor_or_buff;
@@ -272,6 +278,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
         tracking_frame_phase_ = 0;
         last_stage_profile_.tracking_frame_phase = 0;
         model_mismatch_streak_ = 0;
+        lost_search_reacquire_streak_ = 0;
         ResetPreviewPoint();
         if (BeginLostSearch(ds) && SendLostSearch(ds, dg)) {
             safety_suppressed_ = true;
@@ -279,6 +286,10 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             last_stage_profile_.lost_search_active = true;
             last_stage_profile_.lost_search_direction = lost_search_direction_;
             last_stage_profile_.lost_search_yaw_deg = tools::R2D(lost_search_yaw_);
+            last_stage_profile_.lost_search_elapsed_s =
+                LostSearchElapsedSeconds(ds.timestamp);
+            last_stage_profile_.lost_search_reacquire_streak =
+                lost_search_reacquire_streak_;
             last_stage_profile_.control_profile = control_profile_;
             last_stage_profile_.radial_distance_avg_3s_m =
                 lost_search_radial_distance_m_;
@@ -559,18 +570,22 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     }
     if(!model_consistent){
         // A fresh observation that disagrees with the model is not an
-        // immediate confirmed target loss.  During an already active search,
-        // keep the bounded search alive for a couple of detection frames so
-        // one bad armor association cannot turn LostSearch into Lost.
+        // immediate confirmed target loss. During an already active search,
+        // the host-owned lease keeps commanding the bounded recovery path so
+        // a bad armor association cannot turn LostSearch into an electrical
+        // control hold.
         if(!prediction_only && has_observation_debug){
             ++model_mismatch_streak_;
         }else{
             model_mismatch_streak_ = 0;
         }
+        lost_search_reacquire_streak_ = 0;
+        // Once the vision-owned search lease has started, a bad association
+        // must not hand control back to the electrical-control hold state.
+        // Continue the bounded search until its time lease expires; the grace
+        // counter remains telemetry for diagnosing the detector/model.
         const bool continue_search =
-            lost_search_active_ &&
-            model_mismatch_streak_ <= model_mismatch_grace_frames_ &&
-            SendLostSearch(ds, dg);
+            lost_search_active_ && SendLostSearch(ds, dg);
         if(continue_search){
             safety_suppressed_ = true;
             last_stage_profile_.safety_suppressed = true;
@@ -579,6 +594,10 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
                 lost_search_direction_;
             last_stage_profile_.lost_search_yaw_deg =
                 tools::R2D(lost_search_yaw_);
+            last_stage_profile_.lost_search_elapsed_s =
+                LostSearchElapsedSeconds(ds.timestamp);
+            last_stage_profile_.lost_search_reacquire_streak =
+                lost_search_reacquire_streak_;
             last_stage_profile_.control_profile = control_profile_;
             last_stage_profile_.radial_distance_avg_3s_m =
                 lost_search_radial_distance_m_;
@@ -593,7 +612,7 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
             if(show){
                 cv::putText(
                     img,
-                    cv::format("MISMATCH grace:%d/%d; continue search",
+                    cv::format("MISMATCH:%d/%d; vision lease",
                                model_mismatch_streak_,
                                model_mismatch_grace_frames_),
                     cv::Point(20, 305), cv::FONT_HERSHEY_SIMPLEX, 0.60,
@@ -619,12 +638,51 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     }
     model_mismatch_streak_ = 0;
     const bool reacquired_after_search = lost_search_active_;
+    if(reacquired_after_search){
+        ++lost_search_reacquire_streak_;
+        // Require several consecutive model-consistent frames before leaving
+        // the search state. A single accidental association must not end the
+        // vision-owned recovery command.
+        if(lost_search_reacquire_streak_ <
+           lost_search_reacquire_confirm_frames_){
+            if(SendLostSearch(ds, dg)){
+                safety_suppressed_ = true;
+                last_stage_profile_.safety_suppressed = true;
+                last_stage_profile_.lost_search_active = true;
+                last_stage_profile_.lost_search_direction =
+                    lost_search_direction_;
+                last_stage_profile_.lost_search_yaw_deg =
+                    tools::R2D(lost_search_yaw_);
+                last_stage_profile_.lost_search_elapsed_s =
+                    LostSearchElapsedSeconds(ds.timestamp);
+                last_stage_profile_.lost_search_reacquire_streak =
+                    lost_search_reacquire_streak_;
+                last_stage_profile_.control_profile = control_profile_;
+                last_stage_profile_.radial_distance_avg_3s_m =
+                    lost_search_radial_distance_m_;
+                last_stage_profile_.tangent_speed_avg_3s_mps =
+                    lost_search_tangent_speed_mps_;
+                last_stage_profile_.lost_search_omega_deg_s =
+                    tools::R2D(lost_search_last_omega_rad_s_);
+                last_stage_profile_.command_yaw_rate_limit_deg_s =
+                    command_yaw_rate_limit_deg_s_;
+                last_stage_profile_.command_pitch_rate_limit_deg_s =
+                    command_pitch_rate_limit_deg_s_;
+                return false;
+            }
+        }
+    }
     EndLostSearch();
     if(reacquired_after_search){
         // Do not treat the bounded recovery sweep itself as target motion.
         // Start a fresh direction history from the first reacquired frame.
         ResetTrackingMotion();
+        // Rebase the host-side slew state on filtered feedback before the
+        // first normal tracking command. This prevents a stale search angle
+        // from being replayed during reacquisition.
+        ResetCommandSlewToFeedback(ds);
     }
+    lost_search_exhausted_ = false;
     UpdateTrackingMotion(
         model, plan.selected_index, motion_target_yaw, ds.timestamp);
     last_stage_profile_.radial_distance_m =
@@ -641,6 +699,12 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     last_stage_profile_.command_pitch_rate_limit_deg_s =
         command_pitch_rate_limit_deg_s_;
     last_stage_profile_.tracking_frame_phase = frame_phase;
+    const double target_pitch_command_deg =
+        tools::R2D(gimbal_angle.target_pitch) + compensate_pitch;
+    if(std::isfinite(target_pitch_command_deg)){
+        last_valid_target_pitch_deg_ = target_pitch_command_deg;
+        has_last_valid_target_pitch_ = true;
+    }
     Transmit(gimbal_angle,ds,dg);
     return true;
 }
@@ -753,6 +817,33 @@ void AutoArmor::EndLostSearch()
     lost_search_start_time_ = time_point{};
     lost_search_last_update_time_ = time_point{};
     lost_search_sweep_count_ = 0;
+    lost_search_reacquire_streak_ = 0;
+    lost_search_pitch_valid_ = false;
+}
+
+double AutoArmor::LostSearchElapsedSeconds(const time_point &timestamp) const
+{
+    if(!lost_search_active_ || !ValidTimestamp(lost_search_start_time_)){
+        return 0.0;
+    }
+    const time_point end = ValidTimestamp(timestamp)
+        ? timestamp : lost_search_start_time_;
+    const double elapsed = std::chrono::duration<double>(
+        end - lost_search_start_time_).count();
+    return std::isfinite(elapsed) ? std::max(0.0, elapsed) : 0.0;
+}
+
+void AutoArmor::ResetCommandSlewToFeedback(const Data_Save &ds)
+{
+    if(!std::isfinite(ds.camera_yaw_angle) ||
+       !std::isfinite(ds.camera_pitch_angle) ||
+       !ValidTimestamp(ds.timestamp)){
+        return;
+    }
+    last_command_yaw_deg_ = tools::R2D(WrapYaw(ds.camera_yaw_angle));
+    last_command_pitch_deg_ = tools::R2D(ds.camera_pitch_angle);
+    last_command_timestamp_ = ds.timestamp;
+    has_last_command_ = true;
 }
 
 int AutoArmor::DetermineLostSearchDirection() const
@@ -774,6 +865,7 @@ int AutoArmor::DetermineLostSearchDirection() const
 bool AutoArmor::BeginLostSearch(const Data_Save &ds)
 {
     if(lost_search_active_) return true;
+    if(lost_search_exhausted_) return false;
     if(!has_last_tracking_yaw_) return false;
 
     last_motion_summary_ = SummarizeTrackingMotion(ds.timestamp);
@@ -788,6 +880,21 @@ bool AutoArmor::BeginLostSearch(const Data_Save &ds)
     lost_search_last_update_time_ = lost_search_start_time_;
     lost_search_last_omega_rad_s_ = 0.0;
     lost_search_sweep_count_ = 0;
+    lost_search_reacquire_streak_ = 0;
+    if(has_last_valid_target_pitch_ &&
+       std::isfinite(last_valid_target_pitch_deg_)){
+        lost_search_pitch_deg_ = last_valid_target_pitch_deg_;
+        lost_search_pitch_valid_ = true;
+    }else if(std::isfinite(ds.camera_pitch_angle)){
+        lost_search_pitch_deg_ = tools::R2D(ds.camera_pitch_angle);
+        lost_search_pitch_valid_ = true;
+    }else{
+        lost_search_pitch_deg_ = 0.0;
+        lost_search_pitch_valid_ = false;
+    }
+    // Start the vision-owned recovery command from the measured pose rather
+    // than from an older packet left by a previous tracking episode.
+    ResetCommandSlewToFeedback(ds);
     lost_search_active_ = true;
     return true;
 }
@@ -802,7 +909,12 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
             ds.timestamp - lost_search_start_time_).count();
         if(!std::isfinite(elapsed_s) || elapsed_s < 0.0) elapsed_s = 0.0;
     }
-    if(elapsed_s > lost_search_timeout_s_) return false;
+    const double lease_duration_s = std::max(
+        lost_search_timeout_s_, lost_search_min_duration_s_);
+    if(elapsed_s >= lease_duration_s){
+        lost_search_exhausted_ = true;
+        return false;
+    }
 
     double dt_s = 0.0;
     if(ValidTimestamp(ds.timestamp) &&
@@ -827,8 +939,14 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
         // Reverse at half the measured tangential speed, with a distance
         // gain: close targets get a deliberately slower angular command so
         // the A-gear pitch/yaw loop does not amplify its own feedback error.
-        omega = -lost_search_reverse_fraction_ * distance_gain *
+        const double reverse_omega =
+            -lost_search_reverse_fraction_ * distance_gain *
             lost_search_tangent_speed_mps_ / range;
+        // Keep the measured reverse-speed magnitude, but let the bounded
+        // trajectory flip its direction at each search edge.
+        omega = std::copysign(
+            std::abs(reverse_omega),
+            lost_search_direction_ >= 0 ? 1.0 : -1.0);
         const double max_rate = tools::D2R(lost_search_max_rate_deg_s_);
         omega = std::clamp(omega, -max_rate, max_rate);
     }else{
@@ -851,24 +969,28 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
     lost_search_yaw_ = WrapYaw(lost_search_yaw_ + omega * dt_s);
     lost_search_last_update_time_ = ds.timestamp;
 
-    const double offset_deg = std::abs(tools::R2D(WrapYaw(
-        lost_search_yaw_ - lost_search_origin_yaw_)));
-    if(offset_deg >= lost_search_span_deg_){
-        // A stationary target has no motion sign.  Give the bounded search
-        // one opposite-side pass instead of stopping after the first 10°;
-        // EndLostSearch() still prevents the old endless re-start loop.
-        if(lost_search_sweep_count_ >= 1 || elapsed_s >= lost_search_timeout_s_){
-            return false;
-        }
-        ++lost_search_sweep_count_;
-        lost_search_direction_ = -lost_search_direction_;
-        lost_search_yaw_ = lost_search_origin_yaw_;
+    const double signed_offset_deg = tools::R2D(WrapYaw(
+        lost_search_yaw_ - lost_search_origin_yaw_));
+    if(std::abs(signed_offset_deg) >= lost_search_span_deg_){
+        // Bounce at the search boundary instead of snapping back to the
+        // origin. The search remains vision-owned for the full lease and the
+        // angular command stays continuous at both ends of the span.
+        const double boundary_deg = signed_offset_deg >= 0.0
+            ? lost_search_span_deg_ : -lost_search_span_deg_;
+        lost_search_yaw_ = WrapYaw(
+            lost_search_origin_yaw_ + tools::D2R(boundary_deg));
+        lost_search_direction_ = signed_offset_deg >= 0.0 ? -1 : 1;
         lost_search_last_omega_rad_s_ = 0.0;
         lost_search_last_update_time_ = ds.timestamp;
+        ++lost_search_sweep_count_;
     }
 
     double command_yaw_deg = tools::R2D(lost_search_yaw_) + compensate_yaw;
-    double command_pitch_deg = tools::R2D(ds.camera_pitch_angle);
+    // Search only in yaw. Holding the last valid target pitch prevents raw
+    // feedback noise or a stale electrical mode from creating vertical drift
+    // while the target is outside the image.
+    double command_pitch_deg = lost_search_pitch_valid_
+        ? lost_search_pitch_deg_ : tools::R2D(ds.camera_pitch_angle);
     ApplyCommandSlew(
         command_yaw_deg, command_pitch_deg, ds.timestamp,
         command_yaw_deg, command_pitch_deg);
@@ -1321,6 +1443,11 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             track_node ? track_node["lost_search_max_accel_deg_s2"] : YAML::Node{};
         const YAML::Node adaptive_duration_node =
             track_node ? track_node["lost_search_adaptive_duration_s"] : YAML::Node{};
+        const YAML::Node min_duration_node =
+            track_node ? track_node["lost_search_min_duration_s"] : YAML::Node{};
+        const YAML::Node reacquire_confirm_node =
+            track_node ? track_node["lost_search_reacquire_confirm_frames"]
+                       : YAML::Node{};
         const YAML::Node timeout_node =
             track_node ? track_node["lost_search_timeout_s"] : YAML::Node{};
         lost_search_span_deg_ = search_span_node
@@ -1344,9 +1471,13 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
         lost_search_max_accel_deg_s2_ = max_accel_node
             ? max_accel_node.as<double>() : 360.0;
         lost_search_adaptive_duration_s_ = adaptive_duration_node
-            ? adaptive_duration_node.as<double>() : 0.80;
+            ? adaptive_duration_node.as<double>() : 5.0;
+        lost_search_min_duration_s_ = min_duration_node
+            ? min_duration_node.as<double>() : 5.0;
+        lost_search_reacquire_confirm_frames_ = reacquire_confirm_node
+            ? reacquire_confirm_node.as<int>() : 3;
         lost_search_timeout_s_ = timeout_node
-            ? timeout_node.as<double>() : 1.50;
+            ? timeout_node.as<double>() : 5.0;
         if(redetect_cycle_frames_ < 1 ||
            redetect_active_frames_ < 1 ||
            redetect_active_frames_ > redetect_cycle_frames_){
@@ -1387,8 +1518,13 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
            lost_search_max_accel_deg_s2_ <= 0.0 ||
            !std::isfinite(lost_search_adaptive_duration_s_) ||
            lost_search_adaptive_duration_s_ < 0.0 ||
+           !std::isfinite(lost_search_min_duration_s_) ||
+           lost_search_min_duration_s_ <= 0.0 ||
+           lost_search_reacquire_confirm_frames_ < 1 ||
+           lost_search_reacquire_confirm_frames_ > 30 ||
            !std::isfinite(lost_search_timeout_s_) ||
-           lost_search_timeout_s_ <= 0.0){
+           lost_search_timeout_s_ <= 0.0 ||
+           lost_search_timeout_s_ < lost_search_min_duration_s_){
             throw std::runtime_error(
                 "Track motion/lost-search parameters are invalid");
         }
