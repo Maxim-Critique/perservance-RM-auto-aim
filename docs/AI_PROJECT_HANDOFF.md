@@ -10,13 +10,13 @@
 
 - 已提交基线是 `8339c5b fix: add stable host control fallback and H7 handoff record`，不是下文旧的 `4cf3a8d`。当前分支仍为 `sentry-pnp-jump-test-upload`，推送目标是 `userfork/sentry-pnp-jump-test-upload`。
 - 当前工作区还有未提交的控制稳定性改动：AutoArmor 长间隔/脱锁斜率保护、SerialPort 写线前 yaw 12°/pitch 9° 单包限幅、主循环可选限频、命中圆容差、预瞄点保持/8 cm 步长限制、相机设备/帧率初始化修复和 camera profile version 9 全流程耗时/脱锁/俯仰误差元数据。它们尚未在 Ubuntu 完成新的 CMake 编译，不能提前宣称已验证。
-- 当前 `text.yaml` 的权威值包括：`Algorithm.backend=peer`、`USBCamera.enabled=false`、`Control.profile=stable`（内部 profile 3）、`Runtime.max_loop_hz=0.0`（0 表示不限频）、`Camera.frame_rate=165.0`、`Control.command_slew_max_interval_s=0.05`、`Aim.hit_circle_radius_m=0.03`、`Aim.armor_tolerance_radius_m=0.06`、`Aim.max_preview_point_step_m=0.08`、`Transmit.enable_fire=true`、`Transmit.fire_simulation=true`。旧章节中写 `Transmit.enable_fire=false` 的地方均以此覆盖；射击行为仍需遵守 H7 安全门控，不得擅自绕过。
-- 当前主机不能识别用户命名的甲/乙拨片组合：21 字节协议没有遥控器拨片/Gimbal_Mode 字段。H7 门控、PID、pitch 输出和模式切换建议只记录在 `docs/电控待修改记录_2026-12-16.txt`，本仓库没有修改 H7 源码。
+- 当前 `text.yaml` 的权威值包括：`Algorithm.backend=peer`、`USBCamera.enabled=false`、`Control.profile=stable`（内部 profile 3，主机命令斜率兜底）、`Runtime.max_loop_hz=0.0`（0 表示不限频）、`Camera.frame_rate=165.0`、`Control.command_slew_max_interval_s=0.05`、`Aim.hit_circle_radius_m=0.03`、`Aim.armor_tolerance_radius_m=0.06`、`Aim.max_preview_point_step_m=0.08`、`Transmit.enable_fire=true`、`Transmit.fire_simulation=true`。H7 源码没有独立的甲/乙俯仰 PID；当前推荐物理组合是左拨片 UP、右拨片 MID（`s[0]=UP,s[1]=MID`；H7 数值为 UP=1、MID=3、DOWN=2），主机不能通过 USB 反馈自动识别或切换它。旧章节中写 `Transmit.enable_fire=false` 的地方均以此覆盖；射击行为仍需遵守 H7 安全门控，不得擅自绕过。
+- 当前主机不能识别用户命名的拨片组合：21 字节协议没有遥控器拨片/Gimbal_Mode 字段。源码推断左 UP/右 MID 在自动条件失效时回退到 Follow_Chassis，且电机输出分支仍发送三轴电流；左 DOWN/右 UP 会进入扫描/导航，双 UP 会进入零力矩保持。H7 门控、PID、pitch 输出和模式切换建议只记录在 `docs/电控待修改记录_2026-12-16.txt`，本仓库没有修改 H7 源码。
 - 12/14 的旧 camera profile 没有 command 角度列，不能直接证明当日线缆跳变；12/16 21:48 的日志存在 `vision_ms≈1204.5 ms` 的视觉长阻塞。中值滤波 raw/median 平均差小于约 0.2°，不是 20–80° 命令跳变的主因。
 - 12/16 下午与晚间的帧率差异已分段核对：下午 action loop 约 95–103 FPS、相机捕获约 160–165 FPS；晚间 action loop 与相机捕获均约 24 FPS，`camera_query_ms` 约 12–14 ms，而 `vision_ms` 仅约 1–3 ms、显示约 6 ms。晚间下降首先发生在相机输出，不是命中容差/预瞄点几何计算导致。此前 `HikRobot` 忽略配置的 VID:PID、只打开枚举第一个设备，并且只调用旧 `MV_CC_SetFrameRate` 且不检查结果；本轮已改为按 VID:PID 选择设备、关闭触发模式、同时设置新旧帧率 API、启动抓流后读取 `ResultingFrameRate`，并取消可能限速的强制两节点/LatestImagesOnly策略（主机一槽队列仍丢弃旧帧）。需在 Ubuntu/实机查看启动日志确认实际结果。
 - 版本同步时使用 `userfork`，不要照抄下文旧的 `git push origin HEAD`。不经用户明确授权，不自动 commit/push。
 - 本轮（2026-12-17）新增的控制稳定性修改尚未提交、尚未在 Ubuntu 编译：脱锁搜索改为至少
-  5 秒的主机视觉租约，在 ±10° 范围内连续反向折返，持续发送 `found=2/fire=0`，不因
+  5 秒的主机视觉租约，在 ±10° 范围内连续反向折返，持续发送主相机 `found=1/fire=0`，不因
   单次模型不一致交给电控保持态；重新锁定需连续 3 帧确认。重新锁定时主机和串口写线限幅器
   都从滤波反馈重新起算，避免旧俯仰命令逐包追赶。日志升级为 `camera_profile_version=9`，
   增加搜索持续时间/重捕获计数、`command_found/fire` 和俯仰目标-反馈、命令-目标误差列。
@@ -101,7 +101,7 @@
 - 使用正确的 `chrono` 秒数计算帧间隔，恢复 `m_aim_id` 更新，并限制单帧送入 EKF 的装甲板数量。
 - 加入阶段耗时和模型一致性诊断。
 - 目标类型判断由时间周期改为 6 帧周期。每轮前 2 帧完整识别，后 4 帧复用模型预测。观测失败、脱锁、模式切换和模型不一致会清零相位。
-- 脱锁时记录最近水平运动方向，沿反方向慢速搜索。搜索默认 10 度/秒、10 度范围，搜索输出 `found=2`、`fire=0`。重新识别后清除旧运动增量，避免把云台搜索运动当成目标运动。
+- 脱锁时记录最近水平运动方向，沿反方向慢速搜索。搜索默认 10 度/秒、10 度范围，主相机搜索输出 `found=1`、`fire=0`；H7 的 `found=2` 保留给辅助/Omni 转向。重新识别后清除旧运动增量，避免把云台搜索运动当成目标运动。
 - `State` 增加 `LostSearch` 状态，防止搜索命令被旧的安全保持逻辑覆盖。
 
 ### 可视化、性能和开火模拟
@@ -208,7 +208,7 @@ Transmit.enable_fire: true
 Transmit.fire_simulation: true
 Runtime.max_loop_hz: 0.0（0 表示不限频；设置 60.0 可做 60 Hz 稳定性 A/B）
 Camera.frame_rate: 165.0（启动时记录 SDK ResultingFrameRate）
-Control.profile: stable
+Control.profile: stable（主机命令斜率策略；物理 H7 组合推荐左 UP/右 MID）
 Control.command_slew_max_interval_s: 0.05
 Aim.hit_circle_radius_m: 0.03
 Aim.armor_tolerance_radius_m: 0.06

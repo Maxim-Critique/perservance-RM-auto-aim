@@ -81,15 +81,21 @@ Track:
   model_mismatch_grace_frames: 2
 
 # The current 21-byte USB feedback frame does not contain the remote switch
-# position/Gimbal_Mode, so the profile is explicit until the firmware protocol
-# is extended. The host-side stable profile is the default and does not
-# depend on the electrical-control firmware's remote switch. Use A/gear_a for
-# the fast step-like mode, B/gear_b for the smoother laggy mode, or auto for
-# neutral limits. The profile value is logged as 3/1/2/0 respectively.
+# position/Gimbal_Mode, so the host cannot detect a remote switch combination.
+# H7 source inspection shows no independent A/B pitch PID: the switch selects
+# gimbal/chassis modes and output gates. The recommended physical combination
+# is left UP/right MID (s[0]=UP, s[1]=MID): it falls back to Follow_Chassis,
+# keeps the normal motor-output branch, and avoids scan/rotation/zero-force.
+# The host profile below is only a conservative command-slew policy; it cannot
+# move the H7 switches through the current protocol.
 Control:
+  # Host-side stable profile. Before testing set the physical H7 switches to
+  # left UP/right MID (s[0]=UP, s[1]=MID); this is not inferred automatically.
   profile: stable
   command_yaw_rate_deg_s: 240.0
   command_pitch_rate_deg_s: 180.0
+  # Legacy host aliases retained for old logs/configs only; these are not
+  # names of physical H7 switch positions or independent pitch controllers.
   gear_a_pitch_rate_deg_s: 60.0
   gear_b_pitch_rate_deg_s: 180.0
   # Conservative host-side fallback used when the H7 switch/mode is unknown

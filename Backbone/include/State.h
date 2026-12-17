@@ -35,11 +35,11 @@ public:
     }
 
     // Preserve a vision-side bounded search command.  This is deliberately a
-    // separate state from UsbSearch: found=2 is the existing wire-level
-    // search indication, but the main camera owns this command and the USB
-    // auxiliary detector must not overwrite it.
+    // separate state from UsbSearch: the main camera owns this command and
+    // sends found=1, while found=2 remains reserved for the USB auxiliary
+    // detector/Omni steering path.
     void LostSearch(Data_Get& dg) {
-        if (dg.raw_data[18] != 2) {
+        if (dg.raw_data[18] != 1) {
             Suppress(dg);
             return;
         }

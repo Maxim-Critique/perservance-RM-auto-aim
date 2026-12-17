@@ -6,7 +6,7 @@
 一、当前结论
 ------------
 1. 本次只修改主机侧仓库 sentry_04fcc30；H7 电控工程不在本次修改范围内。
-2. 当前 21 字节 USB 反馈帧没有遥控器挡位或 Gimbal_Mode 字段，主机不能可靠判断用户所称的“甲档/乙档”。因此主机侧使用显式 Control.profile，并新增默认的 stable 档。
+2. 当前 21 字节 USB 反馈帧没有遥控器拨片状态或 Gimbal_Mode 字段，主机不能可靠判断用户自定义的“甲档/乙档”。源码中也没有两套独立的自瞄俯仰 PID；拨片主要选择 Gimbal/底盘模式和电机输出门控。因此主机侧只使用显式的 `stable` 命令斜率策略，物理拨片组合必须按 H7 源码选择。
 3. 主机发送给电控的 yaw、pitch 均为“角度（度）×10000”的 int32；H7 解析时再除以 10000。当前主机没有漏掉这个缩放，电控侧不要重复乘或除。
 4. 之前实机出现“左右能跟、上下不跟”时，不能只归因于视觉：H7 自动云台模式还受 Can_open_trigger 和 Fri_watchdog 门控，且电机输出分支还可能受遥控器/裁判系统状态门控。没有发射请求时，这些条件可能让视觉 pitch 没有被真正消费。
 
@@ -16,37 +16,48 @@
 H7_sentry - 直驱yaw - 副本/H7_sentry - 直驱yaw - 副本/gimbal/Gimbal_task/gimbal_task.c
 
 1. 放宽视觉自动云台进入条件
-   Gimbal_Control() 中 found == 1 和 found == 2 的视觉自动模式分支，当前还要求：
+   Gimbal_Control() 中 found == 1 和（仅辅助转向使用的）found == 2 的视觉自动模式分支，当前还要求：
        Can_open_trigger == pdTRUE && Fri_watchdog < 100
    建议只移除这两个与“视觉跟踪是否生效”无关的门控，保留以下安全条件：
        found 值判断、Lost_Auto_Aim == pdFALSE、SCAN_PERMISSION == 0
    理由：发射/摩擦轮看门狗属于射击链路，不应阻断不发射时的 yaw/pitch 跟踪；这正是上下指令可能没有被应用的候选原因。
 
-2. 检查云台电机输出总门控
+2. 主相机脱锁搜索的 found 语义
+   H7 源码中 found==2 会进入 Gimbal_Omni_Auto_Aim，并将 yaw 再减去
+   `yaw_offset`；它是辅助转向路径，不是通用“丢锁”状态。主机已将主相机
+   LostSearch 改为发送 found==1、fire==0，继续走 Gimbal_Front_Auto_Aim，
+   只搜索 yaw 并保持 pitch。这样不会因为脱锁在 Front/Omni 两个控制路径间跳变。
+
+3. 检查云台电机输出总门控
    Gimbal_task() 的电机输出条件应明确允许 Front/Omni/Back 等视觉自动云台模式；不能因为遥控器开关处于无射击或某个默认组合，就把视觉云台输出置零。
    理由：主机日志中已经有非零 pitch 指令；若 H7 输出分支未执行，主机侧再调角度也不会产生俯仰运动。
 
-3. 保留射击安全门
+4. 保留射击安全门
    不要为了让跟踪运行而绕过 trigger、摩擦轮、裁判系统和失控保护。上述修改只解除“跟踪”和“发射准备”之间不必要的耦合；真正的开火请求仍应由独立的射击安全链路决定。
 
-4. 后续协议改进（非本次必须）
+5. 后续协议改进（非本次必须）
    若要让主机自动适配甲/乙挡，应在 USB 帧增加 Gimbal_Mode/遥控器挡位和有效性字段，并在两端约定版本、字节序、超时行为。字段加入前，主机不能猜测电控当前挡位。
 
-三、本次主机侧已经采用的兜底
+三、按 H7 源码确定的物理组合与主机兜底
 ------------------------------
-Control.profile: stable（日志中 control_profile=3）为默认档，主机只对发送角度施加保守的 yaw 150 deg/s、pitch 90 deg/s 斜率限制，不读取也不依赖电控挡位。A/B/auto 仍可手工配置为 1/2/0。
-该档可以降低错误电控反馈或错误挡位造成的突跳，但它不能替代 H7 对视觉自动模式的门控修复；如果 H7 仍把视觉 pitch 输出整体屏蔽，任何主机档位都无法强行驱动电机。
+依据 `gimbal/Gimbal_task/gimbal_task.c` 的实际选择链，推荐物理组合为左拨片 `UP`、右拨片 `MID`，即 `s[0]=UP,s[1]=MID`：
+其中 H7 定义为 `UP=1`、`MID=3`、`DOWN=2`；`Remote_Control.c` 的 `s[0]` 是左拨片，`s[1]` 是右拨片。
+  a. found=1/2 且 `Lost_Auto_Aim==false`、`SCAN_PERMISSION==0`、`Can_open_trigger==true`、`Fri_watchdog<100` 时，仍优先进入 Front/Omni Auto Aim；
+  b. 自动条件短暂不满足时，源码回退到 `Gimbal_Follow_Chassis`，而不是 Scan/Buffer/Outpost；
+  c. `Gimbal_task()` 的输出分支对 `s[0]=UP,s[1]=MID` 仍发送 yaw/pitch/waist 电流；底盘源码对应 `CHASSIS_FOLLOW_GIMBAL`，不引入导航旋转。
+不选左 UP/右 UP（零力矩/保持），不选左 DOWN/右 UP（扫描/导航分支），也不把左 UP/右 DOWN 的底盘旋转模式当作自瞄档。`text.yaml` 的 `Control.profile=stable`（日志 `control_profile=3`）只限制主机命令斜率，不能切换这些 H7 开关。
+如果 `Can_open_trigger` 或 `Fri_watchdog` 门控不成立，任何拨片组合都不能保证 H7 消费视觉 pitch；此时应修 H7 门控，而不是继续放大主机角度。
 
 四、联调验收
 ------------
-1. 不发送开火请求，只运行视觉跟踪；确认 H7 在 found=1/2 时仍进入自动云台模式。
+1. 不发送开火请求，只运行视觉跟踪；确认 H7 在 found=1 时进入直接自动云台模式，found=2 只由真正的辅助转向源使用。
 2. 记录主机发送的 yaw/pitch（角度×10000）与 H7 解码后的角度；两者换算后应一致。
-3. 静止目标和移动目标分别测试甲/乙挡；同时确认 pitch、yaw 都有响应，断目标后不会无限扫转。
+3. 将左拨片 UP/右拨片 MID 作为主测组合；可再用其它源码组合做对照，但不要把它们称作固定的“甲/乙挡”。确认 pitch、yaw 都有响应，断目标后不会无限扫转。
 4. 任何射击相关改动需由电控负责人单独评审，不能用关闭安全门的方式“验证跟踪”。
 
 五、12 月 16 日 21:30 后数据补充
 --------------------------------
-1. 21:30 后的 5 份有效长日志全部记录为 control_profile=3；21 字节协议没有左右拨片状态，因此这四种遥控器组合没有被主机识别为不同 profile。
+1. 21:30 后的 5 份有效长日志全部记录为 control_profile=3；这只表示主机 stable 斜率策略，不代表电控拨片状态。21 字节协议没有左右拨片状态，因此四种遥控器组合没有被主机识别；后续仍应人工确认 `s[0]=UP,s[1]=MID`。
 2. 12 月 14 日的 camera_profile_version=3 日志没有 command_yaw_deg/command_pitch_deg 列，不能直接得到当日的线缆发送角度；只能用 target/lost-search 角度作保守参照。
 3. 新日志中可确认的异常是状态切换时命令突跳：MainTrack→LostSearch 时 pitch 曾出现约 20--62° 单帧变化，Lost→LostSearch 时 yaw 曾出现约 45--81° 单帧变化；raw/median feedback 的平均差异小于约 0.2°，中值滤波不是这次剧烈抖动的主因。
 4. 主机侧已增加两层限制：AutoArmor 在丢锁、长时间间隔和重新锁定时都保持 0.05 s 的最大斜率计算间隔；SerialPort 在真正写入 USB 前再按包限制 yaw 不超过 12°、pitch 不超过 9°，并原地修改 Data_Get，使日志记录的 command_* 与线缆字节一致。

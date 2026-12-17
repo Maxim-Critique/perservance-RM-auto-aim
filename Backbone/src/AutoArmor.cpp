@@ -325,7 +325,10 @@ bool AutoArmor::AutoAim(Mat &img,const Data_Save &ds,Data_Get &dg){
     if(!model){
         // A prediction timeout no longer freezes the command: if recent
         // motion is available, handle_lost_frame emits a bounded reverse
-        // search command with found=2 and fire=0.
+        // search command with found=1 and fire=0.  H7 reserves found=2 for
+        // auxiliary/omni steering, which applies an extra waist-angle term;
+        // the main-camera recovery command must stay on the direct front
+        // auto-aim path.
         handle_lost_frame();
         return false;
     }
@@ -1001,9 +1004,10 @@ bool AutoArmor::SendLostSearch(const Data_Save &ds, Data_Get &dg)
     // pitch jumps exactly when MainTrack changed to LostSearch.
     const int32_t pitch = static_cast<int32_t>(std::lround(
         command_pitch_deg * 1e4));
-    // found=2 is the established non-fire search indication used by the
-    // existing protocol. No electrical-control code or fire flag changes.
-    dg.Vision2Control(yaw, pitch, 0, 2, 0);
+    // found=1 keeps H7 on the direct Front_Auto_Aim path.  fire=0 makes this
+    // a search-only command; it must not enter the auxiliary/omni branch
+    // reserved for a second steering source (found=2).
+    dg.Vision2Control(yaw, pitch, 0, 1, 0);
     return true;
 }
 
@@ -1529,11 +1533,16 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
                 "Track motion/lost-search parameters are invalid");
         }
         const YAML::Node control_node = config["Control"];
+        // Stable is the selected host policy. Keep the fallback aligned with
+        // it if an older text.yaml has no Control node; H7 switches are not
+        // available in the feedback frame.
         std::string profile = control_node && control_node["profile"]
             ? control_node["profile"].as<std::string>() : "stable";
         std::transform(profile.begin(), profile.end(), profile.begin(),
                        [](unsigned char c) { return static_cast<char>(
                            std::tolower(c)); });
+        // Keep the old textual aliases only so older config files still load;
+        // they are host slew policies, not H7 physical switch modes.
         if(profile == "a" || profile == "gear_a" || profile == "jia"){
             control_profile_ = 1;
         }else if(profile == "b" || profile == "gear_b" || profile == "yi"){
@@ -1548,12 +1557,14 @@ YAML::Node AutoArmor::readYAML(const std::string& filename){
             control_profile_ = 3;
         }else{
             throw std::runtime_error(
-                "Control.profile must be stable, auto, A/gear_a or B/gear_b");
+                "Control.profile must be stable or auto (legacy 1/2 aliases are also accepted)");
         }
         const YAML::Node yaw_rate_node = control_node
             ? control_node["command_yaw_rate_deg_s"] : YAML::Node{};
         const YAML::Node pitch_rate_node = control_node
             ? control_node["command_pitch_rate_deg_s"] : YAML::Node{};
+        // Legacy names retained for backward-compatible host configs only;
+        // they do not correspond to H7's left/right remote switches.
         const YAML::Node gear_a_pitch_node = control_node
             ? control_node["gear_a_pitch_rate_deg_s"] : YAML::Node{};
         const YAML::Node gear_b_pitch_node = control_node

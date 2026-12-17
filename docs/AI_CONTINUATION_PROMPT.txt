@@ -54,7 +54,7 @@ Ubuntu 虚拟机中常用路径：~/rm_projects/yiheng_autoaim_2026（以虚拟�
 - 当前性能目标是：`Runtime.max_loop_hz=0` 时不限主机循环，正常相机流下约 100 FPS；需要安全 A/B 时再设 60 Hz。不能把主循环限频当作解决相机 24 FPS 瓶颈的替代方案。
 - 电控返回的 yaw/pitch 有约 3–5 度不固定误差，主机使用轻量中值滤波而非 EKF，并在日志同时记录 raw feedback、filtered feedback、主机目标角和发送角。
 - 脱锁搜索不能写死固定角度和固定速度。应使用最近 3 s 的平均径向距离和平均切向速度，脱锁后按物体切向速度的一半反向搜索，并根据径向距离调整追踪角速度；当前实现要先以日志实测为准，不能再次把搜索运动当成目标运动。
-- 用户把遥控器左右两个三挡拨片的若干组合称作“甲/乙档”，这只是用户命名，不是协议字段。当前 21 字节主机反馈协议没有遥控器拨片或 Gimbal_Mode 字段，主机不能可靠识别这四种组合；不要假装视觉端已经识别了甲/乙。
+- 用户把遥控器左右两个三挡拨片的若干组合称作“甲/乙档”，这只是用户命名，不是源码中的模式名。H7 源码没有独立的甲/乙俯仰 PID；拨片决定 Gimbal/底盘模式和输出门控。按源码选择链，当前推荐物理组合为左 UP/右 MID（`s[0]=UP,s[1]=MID`），其自动条件失效时回退 Follow_Chassis 且仍输出电机；主机只能用 `text.yaml` 的 `Control.profile=stable` 做命令斜率兜底，不能自动切拨片。
 - H7 电控代码只记录修改建议，不在本仓库擅自改 H7 源码。电控负责人应单独审核模式门控、PID、底盘锁止和射击安全。
 - VPN/Clash 必须保持开启。GitHub 能在浏览器打开不等于 Git 的代理配置正确；排查网络时不要要求用户关闭 VPN。
 
@@ -93,14 +93,14 @@ text.yaml 当前关键值（以文件实际内容为最终准）：
 - USBCamera.enabled: false；两路侧面相机不打开、不建额外推理线程。
 - Camera.display_max_width/height: 960/720；只缩放 imshow，不缩放识别、标定和录像输入。
 - Camera.show_motion_state: 0。
-- Control.profile: stable（内部 control_profile_=3），作为电控不可靠时的主机稳定档。
+- Control.profile: stable（内部 control_profile_=3），作为当前主机命令斜率兜底；物理 H7 组合按源码固定为左 UP/右 MID。
 - stable_yaw_rate_deg_s: 150；stable_pitch_rate_deg_s: 90。
 - Control.command_slew_max_interval_s: 0.05；长相机/串口间隔也不能把目标角一次性发出。
 - SerialPort 还会在真正写 USB 前按包限制 yaw 单包变化不超过 12 度、pitch 单包变化不超过 9 度。这个限制覆盖 AutoArmor 没有经过的清零、LostSearch 和辅助路径。
 - Aim.hit_circle_radius_m: 0.03；Aim.armor_tolerance_radius_m: 0.06；Aim.max_preview_point_step_m: 0.08。命中点的 3 cm 圆必须完全落在装甲板投影矩形外扩 6 cm 的容差区域内；预瞄点更换时空间位移最多 8 cm。
 - Aim.default_plate_half_width_m: 0.065、Aim.plate_half_height_m: 0.025；检测到大装甲板时主机暂存半宽 0.115 m。预瞄点速度不在此处增加额外跳变滤波，仍受既有安全角速度和串口限幅约束。
 - Track.redetect_cycle_frames: 6，active_frames: 2，max_prediction_hold_s: 0.50。
-- Track.lost_search_span_deg: 10，lost_search_speed_deg_s: 10，motion_window_s: 3，lost_search_reverse_fraction: 0.5；max_rate 90，max_accel 360，adaptive_duration 5，min_duration 5，timeout 5，reacquire_confirm_frames 3。搜索期间持续 `found=2/fire=0`，完整键名以 text.yaml 为准。
+- Track.lost_search_span_deg: 10，lost_search_speed_deg_s: 10，motion_window_s: 3，lost_search_reverse_fraction: 0.5；max_rate 90，max_accel 360，adaptive_duration 5，min_duration 5，timeout 5，reacquire_confirm_frames 3。主相机搜索期间持续 `found=1/fire=0`；`found=2` 保留给 H7 的辅助/Omni 转向源，完整键名以 text.yaml 为准。
 - Planer.prefer_tracked_armor: true；max_model_observation_error_m: 0.15，max_command_model_observation_error_m: 0.75。
 - Transmit.compensate_pitch: 0.8，compensate_yaw: 0.4，predict_time: 0.07。
 - 当前 text.yaml 的 Transmit.enable_fire=true、fire_simulation=true。这是当前代码状态，不等于 H7 已开放射击；任何改变开火行为、绕过 fire/found/看门狗门控的操作都必须先取得用户明确授权并记录安全风险。模拟字段与真实 tx_fire 分开。
@@ -122,7 +122,7 @@ text.yaml 当前关键值（以文件实际内容为最终准）：
 3. 规划器：优先使用真实观测匹配的装甲板，保留 legacy-nearest 对照；左右等距时选择中心轨迹，不再固定选左；输出 plate/matched/legacy/model-observation 诊断。
 4. PnP：使用 PnP.yaw_error_band_px 的连续候选带，pnp_jump_test 支持 --pnp-band 和 --legacy-nearest。
 5. 跟踪和状态：6 帧周期，前 2 帧完整识别、后 4 帧模型预测；观测失败、脱锁、模式切换、模型不一致会清零相位。预测超时、无有效模型、非有限规划结果或跟踪失效时安全抑制，避免复用旧控制命令。
-6. 脱锁搜索：LostSearch 状态沿最近水平运动方向的反方向搜索，found=2、fire=0；重捕获后清除旧运动增量，避免把云台搜索运动当成目标运动。
+6. 脱锁搜索：LostSearch 状态沿最近水平运动方向的反方向搜索，主相机发送 found=1、fire=0，避免误进入 H7 的辅助 Omni 路径；重捕获后清除旧运动增量，避免把云台搜索运动当成目标运动。
 7. 串口接收：支持流式拆包、半帧、多帧、错位帧头、fd 重连和反馈时间戳插值；Query 改为非阻塞，避免多秒排队等待。
 8. 中值滤波：反馈 yaw/pitch 使用 5 点轻量中值滤波，yaw 按圆周角处理；日志保留 raw/filtered 差异。
 9. 显示/相机：只在 imshow 前缩放，关闭姿态白底窗口；侧面 USB 相机默认禁用。
@@ -162,7 +162,7 @@ D. 日志和配置：
 
 E. 2026-12-17 直连 USB 后的俯仰/脱锁稳定性修改（未编译）：
 - `Track.lost_search_min_duration_s` 和 `lost_search_timeout_s` 默认为 5 s；搜索在 ±10° 内连续折返，不再到边界后跳回原点。
-- 3 秒平均径向距离/切向速度仍用于反向搜索；自适应速度覆盖整个 5 s 租约。搜索期间固定最后有效目标俯仰，仅改变 yaw，持续发送 `found=2`、`fire=0`。
+- 3 秒平均径向距离/切向速度仍用于反向搜索；自适应速度覆盖整个 5 s 租约。搜索期间固定最后有效目标俯仰，仅改变 yaw，持续发送主相机 `found=1`、`fire=0`。
 - 模型不一致不再终止已经开始的视觉搜索租约；重新出现目标需连续 3 帧一致才退出搜索。5 s 耗尽后进入安全抑制，设置 exhausted 标志避免无限重启扫描。
 - 重新锁定时 `AutoArmor` 的斜率状态和 `SerialPort` 的 12°/9° 写线限幅器都从最新滤波反馈重置，防止旧俯仰命令在数百毫秒内逐包追赶。
 - camera profile version 9 新增 `lost_search_elapsed_s`、`lost_search_reacquire_streak`、`command_found`、`command_fire`、`pitch_target_feedback_error_deg` 和 `pitch_command_target_error_deg`。
@@ -191,7 +191,7 @@ F. 命中容差和预瞄点：
 - 16-14-42：5949 行，Lost 1253、LostSearch 658、MainTrack 4038，最大 target yaw 约 42.5 度，最大观测间隔约 29.3 ms。
 - 16-17-14：6197 行，Lost 1947、LostSearch 953、MainTrack 3297，最大 target yaw 约 52.6 度，最大观测间隔约 30.1 ms。
 
-3. 12/16 21:30 后的有效长日志（目录 1216）全部是 control_profile=3：
+3. 12/16 21:30 后的有效长日志（目录 1216）全部是历史配置下的 control_profile=3：
 - 21-40-37：约 60 s，Lost 162、LostSearch 790、MainTrack 464；按旧日志回放，MainTrack -> LostSearch 处 pitch 约 61.8 度跳变，旧 yaw 跳变约 39.7 度。
 - 21-47-49：约 30.4 s，Lost 121、LostSearch 263、MainTrack 319；旧 Lost -> LostSearch yaw 跳变约 64.8 度，pitch 最大约 20.2 度。
 - 21-48-55：约 60 s，Lost 72、LostSearch 607、MainTrack 707；旧 yaw 最大约 74.3 度、pitch 最大约 56.3 度；约 1.254 s 的时间间隔中 vision_ms=1204.5，说明存在一次视觉/检测长阻塞，不是简单串口耗时。
@@ -206,7 +206,7 @@ F. 命中容差和预瞄点：
 - Lost/安全抑制/辅助路径可能绕过 AutoArmor 的单一斜率限制；
 - 视觉推理曾出现约 1.2 s 阻塞，不能把所有卡顿归咎于串口或电控。
 
-6. 不能忽略的电控根因：H7 的不同拨片模式可能有不同 PID/模式门控。用户观察到一档左右跟踪而上下阶跃抖动、另一档更平滑但滞后；主机无法从当前协议识别拨片状态。H7 自动模式中曾发现 found==1/2 还受 Can_open_trigger 和 Fri_watchdog 门控，相关建议已写入 docs/电控待修改记录_2026-12-16.txt。主机稳定档只能限制命令，不能替 H7 修复错误模式门控。
+6. 不能忽略的电控根因：H7 的不同拨片组合会改变 Gimbal/底盘模式和输出门控；源码没有两套独立的自瞄俯仰 PID。用户观察到一档左右跟踪而上下阶跃抖动、另一档更平滑但滞后；主机无法从当前协议识别拨片状态。按源码当前主测组合为左 UP/右 MID（s[0]=UP,s[1]=MID）。H7 自动模式中 found==1/2 还受 Can_open_trigger 和 Fri_watchdog 门控，相关建议已写入 docs/电控待修改记录_2026-12-16.txt。主机稳定档只能限制命令，不能替 H7 修复错误模式门控。
 
 7. 12/16 下午与晚间帧率差异的定量结论：下午 action loop 约 95–103 FPS、相机捕获约 160–165 FPS；晚间 action loop 与相机捕获均约 24 FPS，`camera_query_ms` 约 12–14 ms，而 `vision_ms` 约 1–3 ms、显示约 6 ms。晚间瓶颈首先在相机实际输出，不是预瞄点几何或中值滤波。旧 `HikRobot` 忽略 VID:PID、只开枚举第一个设备、只调用未检查的旧 `MV_CC_SetFrameRate`；本轮改为按 VID:PID 选择设备，强制 `TriggerMode=Off`，同时设置旧/新帧率 API，启动抓流后读取 `ResultingFrameRate`，并取消可能限速的 `LatestImagesOnly`/两节点强制设置，保留主机一槽队列丢弃旧帧，另移除 `GetImageBuffer` 前固定 1 ms 睡眠。必须在 Ubuntu 启动日志确认实际帧率；若仍为约 24 FPS，再检查 USB3 链路、曝光上限和相机固件。
 
@@ -218,7 +218,8 @@ F. 命中容差和预瞄点：
 H7_sentry - 直驱yaw - 副本/H7_sentry - 直驱yaw - 副本/gimbal/Gimbal_task/gimbal_task.c
 
 已经确认/建议人工检查：
-- 主机 21 字节反馈协议没有拨片状态；若要区分甲/乙，H7 需要显式上报模式，或在 H7 内确保各模式行为一致。
+- 主机 21 字节反馈协议没有拨片状态；若要区分用户自定义的组合，H7 需要显式上报模式，或在 H7 内确保各模式行为一致。当前不把它们称作固定“甲/乙档”。
+- 源码选择链推荐左 UP/右 MID（s[0]=UP,s[1]=MID）作为主测组合；H7 定义 UP=1、MID=3、DOWN=2，Remote_Control.c 中 s[0] 是左拨片、s[1] 是右拨片。自动门控满足时走 Front Auto Aim，门控短暂失效时回退 Follow Chassis，且输出分支仍发送 yaw/pitch/waist 电流；双 UP 为零力矩保持，左 DOWN/右 UP 可能进入扫描/导航。
 - H7 自动跟踪分支的 found==1/2 目前还受 Can_open_trigger==pdTRUE 和 Fri_watchdog<100 等条件影响；建议只移除会误挡自瞄的门控，保留 found、Lost_Auto_Aim==pdFALSE、SCAN_PERMISSION==0 和射击安全门。
 - 检查 Front/Omni/Back 自动模式是否真的把 yaw/pitch 命令送到对应电机输出分支；检查 pitch 符号、单位、PID 限幅和模式切换清零。
 - 保留射击互锁；不要用关闭安全门验证跟踪。

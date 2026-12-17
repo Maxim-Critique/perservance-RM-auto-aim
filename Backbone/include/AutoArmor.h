@@ -59,9 +59,9 @@ public:
         double lost_search_elapsed_s = 0.0;
         int lost_search_reacquire_streak = 0;
         // Three-second motion summary used by adaptive lost-target search.
-        // 0=auto, 1=gear A, 2=gear B, 3=host-side stable profile.
-        // The stable profile is independent of the remote switch because the
-        // current USB feedback frame does not carry Gimbal_Mode.
+        // 0=auto, 1/2 are retained only for old configuration files, and 3
+        // is the selected host-side stable profile. The current USB feedback
+        // frame does not carry the H7 switch combination or Gimbal_Mode.
         int control_profile = 3;
         double radial_distance_m = 0.0;
         double radial_distance_avg_3s_m = 0.0;
@@ -213,9 +213,9 @@ private:
     bool lost_search_pitch_valid_ = false;
 
     // The current USB feedback protocol does not expose the remote switch
-    // position/Gimbal_Mode. Keep the selected electrical-control profile
-    // explicit and log it.  Profile 3 is a host-side conservative fallback:
-    // it does not depend on the electrical-control firmware's switch state.
+    // position/Gimbal_Mode. Keep the host command policy explicit and log it.
+    // Profile 3 is the selected conservative policy; the recommended H7
+    // physical switch combination is left UP/right MID (s[0]=UP,s[1]=MID).
     int control_profile_ = 3;
     double command_yaw_rate_limit_deg_s_ = 240.0;
     double command_pitch_rate_limit_deg_s_ = 180.0;
