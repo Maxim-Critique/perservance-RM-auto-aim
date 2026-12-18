@@ -1,0 +1,19 @@
+相机 USB 速率测试
+=================
+
+用途：只测试 HikRobot 主相机的 USB/SDK 取帧速度，不启动自瞄、ROS2、串口、电控或侧面相机。
+
+运行方式（无需输入终端命令）：
+1. 在 VS Code 打开 Test/src/camera_usb_speed_test.cpp。
+2. 点击右上角或底部的三角形运行按钮。
+3. 默认运行配置是“Run camera USB speed test”；首次运行会自动构建独立的
+   build-camera-usb 目标，然后自动测试约 12 秒。
+4. 结果会显示在 VS Code 的调试控制台，并写入 logs/camera_usb_speed_test_latest.txt。
+
+判定：
+- PASS：SDK 采集至少 120 FPS，主线程取帧至少 80 FPS，满足主机约 100 FPS 的运行目标。
+- FAIL 且采集低于 60 FPS：优先检查相机是否直连 USB3、VMware USB 控制器、线缆、
+  TriggerMode 和相机实际协商帧率；这通常不是视觉算法速度问题。
+- 采集足够但主线程取帧不足：检查显示窗口、CPU 占用或主线程阻塞。
+
+测试默认使用主相机 VID:PID 2bdf:0001、曝光 2500 us、请求帧率 165 FPS。

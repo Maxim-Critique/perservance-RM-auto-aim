@@ -131,6 +131,17 @@ add_executable(pnp_jump_test
     ${commonSources}
 )
 
+# Standalone camera/USB benchmark.  It intentionally links only the camera
+# driver and logger, so clicking its VS Code run configuration does not start
+# ROS2, vision inference, serial control, or the side cameras.
+add_executable(camera_usb_speed_test
+    "${CMAKE_SOURCE_DIR}/Test/src/camera_usb_speed_test.cpp"
+    "${CMAKE_SOURCE_DIR}/io/src/hikrobot.cpp"
+    "${CMAKE_SOURCE_DIR}/tools/logger.cpp"
+)
+
+find_package(spdlog REQUIRED)
+
 find_library(MVS libMvCameraControl.so PATHS /opt/MVS/lib /opt/MVS/lib/64)
 
 target_link_libraries(action
@@ -179,6 +190,15 @@ target_link_libraries(pnp_jump_test
     ${rmw_LIBRARIES}
     ${rosidl_runtime_c_LIBRARIES}
     ${rosidl_typesupport_interface_LIBRARIES}
+)
+
+target_link_libraries(camera_usb_speed_test
+    ${OpenCV_LIBS}
+    fmt::fmt
+    spdlog::spdlog
+    Threads::Threads
+    ${MVS}
+    ${LIBUSB_LIBRARIES}
 )
 
 if(AUTO_AIM_TONGJI_VISION)

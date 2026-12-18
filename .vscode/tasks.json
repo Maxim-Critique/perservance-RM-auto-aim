@@ -19,6 +19,21 @@
                 "kind": "build",
                 "isDefault": true
             }
+        },
+        {
+            "label": "Build camera USB speed test",
+            "type": "shell",
+            "command": "bash",
+            "args": [
+                "-lc",
+                "set -e; source /opt/ros/humble/setup.bash; cmake -S . -B build-camera-usb -DCMAKE_BUILD_TYPE=Release -DAUTO_AIM_TONGJI_VISION=OFF; cmake --build build-camera-usb --target camera_usb_speed_test -j$(nproc)"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "problemMatcher": [
+                "$gcc"
+            ]
         }
     ]
 }
