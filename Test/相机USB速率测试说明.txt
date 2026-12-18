@@ -4,9 +4,11 @@
 用途：只测试 HikRobot 主相机的 USB/SDK 取帧速度，不启动自瞄、ROS2、串口、电控或侧面相机。
 
 运行方式（无需输入终端命令）：
-1. 在 VS Code 打开 Test/src/camera_usb_speed_test.cpp。
-2. 点击右上角或底部的三角形运行按钮。
-3. 默认运行配置是“Run camera USB speed test”；首次运行会自动构建独立的
+1. 在 Ubuntu 虚拟机的 VS Code 打开 Test/src/camera_usb_speed_test.cpp。
+2. 打开左侧“运行和调试”，在配置下拉框选择“Run camera USB speed test”，
+   再点击绿色三角形。不要使用“Run C++ File”，否则 VS Code 会绕过 CMake，
+   直接用 gcc 编译并提示找不到 opencv2/core.hpp。
+3. 首次运行会自动构建独立的
    build-camera-usb 目标，然后自动测试约 12 秒。
 4. 结果会显示在 VS Code 的调试控制台，并写入 logs/camera_usb_speed_test_latest.txt。
 

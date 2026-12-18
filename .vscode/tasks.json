@@ -26,7 +26,7 @@
             "command": "bash",
             "args": [
                 "-lc",
-                "set -e; source /opt/ros/humble/setup.bash; cmake -S . -B build-camera-usb -DCMAKE_BUILD_TYPE=Release -DAUTO_AIM_TONGJI_VISION=OFF; cmake --build build-camera-usb --target camera_usb_speed_test -j$(nproc)"
+                "set -e; source /opt/ros/humble/setup.bash; cmake -S . -B build-camera-usb -DCMAKE_BUILD_TYPE=Release -DAUTO_AIM_TONGJI_VISION=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON; cmake --build build-camera-usb --target camera_usb_speed_test -j$(nproc)"
             ],
             "options": {
                 "cwd": "${workspaceFolder}"
